@@ -2,6 +2,24 @@
 
 # Hermes Whiteboard
 
+## Swagatar fork status
+
+This fork is pinned to upstream **v0.1.10**, commit
+`78950eb1216b6a2679f4a6e54ee9dcf7e8292b41`. Its divergence here is **hygiene only**:
+CI and documentation, not product or security fixes. Hidden sessions, inherited
+full tool access, prompt-only restraint, cross-profile board storage, and export
+and input guardrail gaps remain outstanding. See [SECURITY.md](SECURITY.md).
+
+The installation commands below are inherited **upstream installation instructions**,
+not fork trial guidance or approval to install this fork. A safe fork trial still
+requires separately reviewed guardrails and explicit installation authorization.
+
+There are no dependency manifests or third-party runtime dependencies. Dependabot
+is not configured for now. CI installs `pytest==9.0.2` as separate test tooling;
+it does not install or enable Hermes or this plugin. CI uses Node 22 and Python
+3.12, with a pinned, sparse Hermes source checkout solely for the icon registry
+required by `check.mjs` (`HERMES_DESKTOP_SRC`), not a running host.
+
 An agentic whiteboard for Hermes Desktop. You think a plan through on a board. Hermes lays it out, finds the groups in your notes, and sends agents to do the work, right there on the board.
 
 Part of [Hermes Folio](https://adolanium.github.io/hermes-folio/), with [Sheets](https://github.com/Adolanium/hermes-sheets) and [Data](https://github.com/Adolanium/hermes-data). Each works alone.
