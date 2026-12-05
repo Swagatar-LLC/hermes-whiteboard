@@ -1,16 +1,10 @@
-"""Where the chat agent and the Whiteboard page meet, under ``<hermes home>/plugin-data/whiteboard/``.
+"""Canonical profile-scoped boards and the chat inbox, links and follow state.
 
-- ``boards/<id>.json``: a copy of each board that the Whiteboard page writes while chat access is
-  on, so the agent can read a board from any chat. The page owns these files: it rewrites one after
-  every save and deletes them all when the person turns chat access off.
-- ``inbox/<id>.json``: what the agent sent the page, a new board or a set of proposed changes. The
-  page takes each entry and acknowledges it, which removes the file. Proposed changes then wait on
-  the board until the person reviews them; nothing here writes to a board.
-- ``links.json``: which chat each board is linked to, ids only. The page writes it whether or not
-  chat access is on, so a linked board can show that its chat is working without sharing a word of
-  the board.
-- ``follow.json``: what the hooks saw in linked chats (follow.py): the state of each chat's latest
-  turn, which board changes each chat has been told about, and the id a chat took after a compaction.
+Boards default to ``<profile home>/plugin-data/whiteboard/boards``; settings can
+select an existing external directory. Chat readers project canonical items in
+memory, never maintain mirrored files. Disabling sharing preserves every board.
+Legacy note-shaped boards remain readable; canonical replacements preserve hidden
+backups. Proposals only enter the inbox until the person accepts them.
 """
 
 from __future__ import annotations
@@ -31,12 +25,13 @@ _MAX_INBOX = 50
 def data_dir() -> Path:
     try:
         from plugins.plugin_storage import plugin_data_dir
-        return plugin_data_dir("whiteboard")
+        path = plugin_data_dir("whiteboard")
     except Exception:
         home = Path(os.environ.get("HERMES_HOME") or Path.home() / ".hermes")
         path = home / "plugin-data" / "whiteboard"
-        path.mkdir(parents=True, exist_ok=True)
-        return path
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path.chmod(0o700)
+    return path
 
 
 def hermes_home() -> Path:
@@ -45,9 +40,60 @@ def hermes_home() -> Path:
 
 
 def _write_json(path: Path, value) -> None:
-    tmp = path.with_name(f".{path.name}.tmp")
-    tmp.write_text(json.dumps(value, ensure_ascii=False), encoding="utf-8")
-    tmp.replace(path)
+    import tempfile
+    fd, name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(value, stream, ensure_ascii=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(name, path)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+def _config():
+    from hermes_cli.config import load_config, save_config
+    return load_config, save_config
+
+
+def settings() -> dict:
+    load_config, _ = _config()
+    raw = load_config().get("plugins", {}).get("entries", {}).get("whiteboard", {}).get("settings", {})
+    return {"boardStore": raw.get("boardStore", ""), "exportRoots": raw.get("exportRoots", []),
+            "agentProfile": raw.get("agentProfile", "whiteboard-agent")}
+
+
+class InvalidSettings(ValueError):
+    pass
+
+
+def set_settings(value: dict) -> dict:
+    from contextlib import ExitStack
+    load_config, save_config = _config()
+    # Reject symlink components using the export descriptor walk.
+    picked = _picked()
+    for raw in [value.get("boardStore", ""), *value.get("exportRoots", [])]:
+        if not raw:
+            continue
+        try:
+            path = picked._path(raw)
+            if any(path.is_relative_to(root) for root in picked._protected(hermes_home())):
+                raise ValueError("Custom storage and export roots must be outside Hermes home")
+            with ExitStack() as stack:
+                picked._external_directory(path, hermes_home(), stack)
+        except (ValueError, OSError) as error:
+            raise InvalidSettings(str(error)) from None
+    current = settings()
+    if value.get("boardStore", "") != current["boardStore"] and Boards().all():
+        raise InvalidSettings("Move or remove existing boards before changing the board store; no files were moved")
+    config = load_config()
+    config.setdefault("plugins", {}).setdefault("entries", {}).setdefault("whiteboard", {})["settings"] = value
+    save_config(config)
+    result = settings()
+    if result != value:
+        raise ValueError("Settings read-back failed")
+    return result
 
 
 def _read_json(path: Path):
@@ -57,13 +103,95 @@ def _read_json(path: Path):
         return None
 
 
-class Boards:
-    """The page's copies of its boards, plus whether the person lets chats see them."""
+def projection(board: dict) -> dict:
+    """Read-only chat view of canonical items; legacy note-shaped boards still work."""
+    if not isinstance(board.get("items"), list):
+        return board
+    items = board["items"]
+    lookup = {i.get("id"): i for i in items}
+    notes = []
+    for item in items:
+        if item.get("kind") != "note":
+            continue
+        note = dict(item)
+        note["section"] = lookup.get(item.get("frame"), {}).get("title")
+        progress = item.get("progress")
+        note["status"] = progress.get("state") if isinstance(progress, dict) else None
+        result = next((i for i in items if i.get("kind") == "result" and i.get("for") == item.get("id")), None)
+        if result:
+            note["result"] = f"{result.get('title', '')}: {result.get('text', '')}"
+        notes.append(note)
+    chat = board.get("chat")
+    return {**board, "notes": notes,
+            "sections": [i for i in items if i.get("kind") in {"frame", "waypoint"}],
+            "chat": chat.get("id") if isinstance(chat, dict) else chat}
 
-    def __init__(self, root: Path | None = None):
-        self.dir = (root or data_dir()) / "boards"
-        self.dir.mkdir(parents=True, exist_ok=True)
-        self.settings_path = self.dir.parent / "sharing.json"
+
+def _picked():
+    try:
+        from . import picked
+        return picked
+    except ImportError:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("hermes_whiteboard_picked", Path(__file__).with_name("picked.py"))
+        picked = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(picked)
+        return picked
+
+
+class Boards:
+    """Canonical profile-scoped boards. Chat projections never create mirror files."""
+
+    def __init__(self, root: Path | None = None, *, shared: bool = False):
+        self.root = root or data_dir()
+        custom = settings()["boardStore"] if root is None else ""
+        self.base = _picked()._path(custom) if custom else self.root
+        self.dir = self.base / ("hermes-whiteboard" if custom else "boards")
+        self.custom = bool(custom)
+        self.shared = shared
+        self.settings_path = self.root / "sharing.json"
+
+    def _directory(self, stack):
+        picked = _picked()
+        parent = picked._external_directory(self.base, hermes_home(), stack) if self.custom else picked._directory(self.root, stack)
+        name = "hermes-whiteboard" if self.custom else "boards"
+        try:
+            os.mkdir(name, mode=0o700, dir_fd=parent)
+        except FileExistsError:
+            pass
+        fd = picked._directory(self.dir, stack, parent, [name])
+        os.fchmod(fd, 0o700)
+        if self.custom:
+            marker = ".whiteboard-store"
+            try:
+                raw = os.open(marker, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+            except FileNotFoundError:
+                if os.listdir(fd):
+                    raise ValueError("Custom board directory is not an owned whiteboard store")
+                raw = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd)
+                with os.fdopen(raw, "w") as stream:
+                    stream.write("hermes-whiteboard:1\n")
+            else:
+                import stat
+                with os.fdopen(raw, "r") as stream:
+                    if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode) or stream.read(64) != "hermes-whiteboard:1\n":
+                        raise ValueError("Invalid whiteboard store marker")
+        return fd
+
+    def _read(self, fd, name):
+        import stat
+        try:
+            raw = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+            with os.fdopen(raw, "r", encoding="utf-8") as stream:
+                if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                    return None
+                value = json.load(stream)
+            if (isinstance(value, dict) and value.get("id") == name[:-5]
+                    and (isinstance(value.get("items"), list) or isinstance(value.get("notes"), list))):
+                return projection(value) if self.shared else value
+        except (OSError, ValueError):
+            return None
+        return None
 
     def sharing(self) -> dict:
         value = _read_json(self.settings_path)
@@ -73,46 +201,94 @@ class Boards:
 
     def set_sharing(self, on: bool) -> None:
         _write_json(self.settings_path, {"on": bool(on), "at": time.time()})
-        if not on:
-            self.prune([])
 
     def put(self, board: dict) -> bool:
         bid = str(board.get("id") or "")
-        if not BOARD_ID.match(bid):
+        if not BOARD_ID.fullmatch(bid):
             return False
-        _write_json(self.dir / f"{bid}.json", board)
+        from contextlib import ExitStack
+        import secrets
+        import stat
+        with ExitStack() as stack:
+            parent = self._directory(stack)
+            name = f"{bid}.json"
+            old = self._read(parent, name)
+
+            try:
+                mode = os.stat(name, dir_fd=parent, follow_symlinks=False).st_mode
+                if not stat.S_ISREG(mode) or old is None:
+                    raise ValueError("Board destination must be an existing board regular file")
+            except FileNotFoundError:
+                pass
+            if old is not None and "items" not in old and "items" in board:
+                # Preserve the old chat mirror inode before replacing its directory entry.
+                backup = f".legacy-{bid}-{secrets.token_hex(8)}.json"
+                os.link(name, backup, src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
+            temporary = ".board-" + secrets.token_hex(16)
+            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=parent)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                    json.dump(board, stream, ensure_ascii=False)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(temporary, name, src_dir_fd=parent, dst_dir_fd=parent)
+            finally:
+                try:
+                    os.unlink(temporary, dir_fd=parent)
+                except FileNotFoundError:
+                    pass
         return True
 
     def get(self, bid: str) -> dict | None:
-        if not BOARD_ID.match(bid or ""):
+        if not BOARD_ID.fullmatch(bid or ""):
             return None
-        value = _read_json(self.dir / f"{bid}.json")
-        return value if isinstance(value, dict) else None
+        from contextlib import ExitStack
+        with ExitStack() as stack:
+            return self._read(self._directory(stack), f"{bid}.json")
 
     def all(self) -> list[dict]:
+        from contextlib import ExitStack
         out = []
-        for path in sorted(self.dir.glob("*.json")):
-            value = _read_json(path)
-            if isinstance(value, dict) and value.get("id"):
-                out.append(value)
-        out.sort(key=lambda b: -(b.get("updatedAt") or 0))
+        with ExitStack() as stack:
+            fd = self._directory(stack)
+            for name in sorted(os.listdir(fd)):
+                if not name.endswith(".json") or not BOARD_ID.fullmatch(name[:-5]):
+                    continue
+                value = self._read(fd, name)
+                if isinstance(value, dict) and value.get("id") == name[:-5]:
+                    out.append(value)
+        out.sort(key=lambda b: -b["updatedAt"] if type(b.get("updatedAt")) in (int, float) else 0)
         return out
 
     def remove(self, bid: str) -> bool:
-        if not BOARD_ID.match(bid or ""):
+        if not BOARD_ID.fullmatch(bid or ""):
             return False
-        path = self.dir / f"{bid}.json"
-        existed = path.exists()
-        path.unlink(missing_ok=True)
-        return existed
+        from contextlib import ExitStack
+        with ExitStack() as stack:
+            fd = self._directory(stack)
+            if self._read(fd, f"{bid}.json") is None:
+                return False
+            try:
+                os.unlink(f"{bid}.json", dir_fd=fd)
+                return True
+            except FileNotFoundError:
+                return False
 
     def prune(self, keep: list[str]) -> int:
-        wanted = {b for b in keep if BOARD_ID.match(str(b))}
+        from contextlib import ExitStack
+        if len(keep) > 1000 or any(not isinstance(b, str) or not BOARD_ID.fullmatch(b) for b in keep):
+            raise ValueError("Prune requires at most 1000 valid board ids")
+        wanted = set(keep)
         removed = 0
-        for path in self.dir.glob("*.json"):
-            if path.stem not in wanted:
-                path.unlink(missing_ok=True)
-                removed += 1
+        with ExitStack() as stack:
+            fd = self._directory(stack)
+            for name in os.listdir(fd):
+                if name.endswith(".json") and BOARD_ID.fullmatch(name[:-5]) and name[:-5] not in wanted:
+                    value = self._read(fd, name)
+                    # Historical mirrors are not canonical boards and are preserved.
+                    if value is not None and "items" in value:
+                        os.unlink(name, dir_fd=fd)
+                        removed += 1
         return removed
 
     def find(self, ref: str) -> dict | None:
@@ -120,7 +296,7 @@ class Boards:
         ref = str(ref or "").strip()
         if not ref:
             return None
-        hit = self.get(ref) if BOARD_ID.match(ref) else None
+        hit = self.get(ref) if BOARD_ID.fullmatch(ref) else None
         if hit:
             return hit
         boards = self.all()
@@ -137,9 +313,14 @@ class Inbox:
 
     def __init__(self, root: Path | None = None):
         self.dir = (root or data_dir()) / "inbox"
-        self.dir.mkdir(parents=True, exist_ok=True)
+        self.dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.dir.chmod(0o700)
 
     def put(self, entry: dict) -> None:
+        if not ENTRY_ID.fullmatch(str(entry.get("id", ""))):
+            raise ValueError("Invalid inbox entry id")
+        if len(json.dumps(entry, ensure_ascii=False).encode("utf-8")) > 64 * 1024:
+            raise ValueError("Inbox entry exceeds 64 KiB")
         _write_json(self.dir / f"{entry['id']}.json", entry)
         for old in sorted(self.dir.glob("w*.json"), key=lambda p: p.stat().st_mtime)[:-_MAX_INBOX]:
             old.unlink(missing_ok=True)
@@ -162,7 +343,7 @@ class Inbox:
 
 
 def _chat_id(value) -> str:
-    return value if isinstance(value, str) and 0 < len(value) <= 200 else ""
+    return value if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", value) else ""
 
 
 class Links:
@@ -172,9 +353,11 @@ class Links:
         self.path = (root or data_dir()) / "links.json"
 
     def set(self, links) -> int:
+        if not isinstance(links, dict) or len(links) > 60:
+            raise ValueError("Links require at most 60 entries")
         clean = {}
         for board, chat in (links.items() if isinstance(links, dict) else []):
-            if BOARD_ID.match(str(board)) and _chat_id(chat):
+            if BOARD_ID.fullmatch(str(board)) and _chat_id(chat):
                 clean[str(board)] = chat
         _write_json(self.path, {"links": clean, "at": time.time()})
         return len(clean)
@@ -182,7 +365,7 @@ class Links:
     def all(self) -> dict:
         value = _read_json(self.path)
         links = value.get("links") if isinstance(value, dict) else None
-        return {b: c for b, c in links.items() if BOARD_ID.match(str(b)) and _chat_id(c)} if isinstance(links, dict) else {}
+        return {b: c for b, c in links.items() if BOARD_ID.fullmatch(str(b)) and _chat_id(c)} if isinstance(links, dict) else {}
 
     def stamp(self) -> int:
         """Changes whenever the file does, so a reader can keep what it parsed."""

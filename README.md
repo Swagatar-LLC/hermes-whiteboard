@@ -48,15 +48,11 @@ A desktop plugin installed from the command line starts switched off. Open **Cap
 
 ### More than one Hermes profile
 
-The Whiteboard page is part of the Desktop app, so it shows in every profile and your boards are the same in all of them. Hand to Hermes, Run the route and Ask run in the profile you have selected, with that profile's models.
+Boards belong to the selected connection and profile, not the Desktop installation. The backend must be available; otherwise the page is read-only. Planning and Ask use tool-less model calls. Research uses a separately configured, pre-existing web-only agent profile.
 
-The chat tools (`whiteboard_list`, `whiteboard_read`, `whiteboard_propose`, `whiteboard_create`) are the agent half, and Hermes installs and switches on agent plugins for each profile separately. To let chats in another profile reach your boards, install Whiteboard for that profile as well:
+**Settings › Storage** selects an existing external parent directory and export roots. Custom boards use an owned `hermes-whiteboard/` child with a `.whiteboard-store` marker; unrelated JSON files are never adopted. Blank storage uses the profile's `plugin-data/whiteboard/boards/`. Existing custom-store files are preserved in place, not automatically moved into the new child. Changing a nonempty store is refused without moving files. Roots must be narrow, outside Hermes state and dot-directories, never `/` or your home. Export roots start empty, so exports initially refuse.
 
-```sh
-hermes -p <profile> plugins install Adolanium/hermes-whiteboard
-```
-
-Then switch it on in **Capabilities › Plugins** while that profile is selected. In a profile without it, the board works as usual and Settings says the chat tools are not running there.
+On an empty store, **Move N boards into profile …** migrates legacy Desktop boards only after a click. Every board and the old agent-profile preference are read back before marking migration verified. Originals remain in renderer storage, with additional `migrated.` backups; failed or interrupted migration can be retried. Old chat-mirror files are preserved as hidden `.legacy-*.json` siblings before their canonical replacements are written. Do not clear renderer storage until migration is verified. Unsaved edits after backend failure remain only in memory: retry before closing Desktop.
 
 ## Keys
 
@@ -76,12 +72,13 @@ Then switch it on in **Capabilities › Plugins** while that profile is selected
 
 Nothing runs until you click.
 
-- **Laying out a board, grouping notes, unpacking a result and the final brief** each start one hidden Hermes session. They are told to use no tools.
-- **Hand to Hermes, Run the route and Ask** start hidden Hermes sessions that may use your Hermes tools, mainly web search and page reading. Each agent is told not to send messages, write files, run commands or schedule anything. If one uses such a tool anyway, its result card says which.
-- **Approval prompts inside these sessions are denied automatically,** because nobody could see them.
-- **Budgets.** An agent stops after 4 minutes or 24 tool calls. At most three run at once. Every run has a Stop button.
-- Hermes gives plugins no way to delete sessions, so these stay hidden in your session store.
-- **Which model does the work.** Settings has a **Planning model** (laying out, grouping, unpacking, the brief) and an **Agent model** (Hand to Hermes, Run the route, Ask). Both start on "Hermes default", which sends nothing extra, so your Hermes default model does everything. Pick another and Whiteboard names that model when it creates the session. The list holds the models Hermes says you are signed in to. Sign-in and keys stay in Hermes and never reach the plugin.
+- **Laying out, grouping, unpacking, the final brief and Ask** use tool-less `llm.oneshot` calls, never agent sessions. The host chooses the planning model; the legacy planning-model preference is not applied.
+- **Hand to Hermes and Run the route** create visible sessions in a dedicated web-only profile. Both the advertised and assembled tool lists must be verified. Later tool-bearing session updates are rechecked. Sessions whose tool-progress mode is disabled, unknown or unsupported refuse before the prompt is sent.
+- **Approval prompts inside these sessions are denied automatically.** This is supplementary; the tool grant is the enforcing boundary.
+- **Budgets.** An agent stops after 4 minutes or 24 observed tool calls. At most three run at once. Every run has a Stop button.
+- Runs stay visible until archived from the board. Failed preflights are archived automatically; successful runs require manual archival.
+- **Which model does the work.** The Agent model applies to research sessions. Sign-in and keys stay in Hermes and never reach the plugin.
+- **Web leakage remains possible.** URL tripwires inspect whole extraction URLs, encoded chunks and board-text matches, with an eight-distinct-host cap per run. Detection is best-effort and after tool start: it cannot retract an in-flight fetch, prevent search-query leakage or catch every encoding. Non-person notes require consent; provenance is not authenticated against a local process that can rewrite board storage.
 - **No silent fallback.** If Hermes cannot use a model you picked, that run stops and says so. It is not retried on your default. A result done by a picked model says which one at the bottom of its card.
 
 Model calls apply normal usage costs, and each model is billed by its own provider.
@@ -89,14 +86,14 @@ Model calls apply normal usage costs, and each model is billed by its own provid
 ## Privacy
 
 ```text
-Your Hermes Desktop  →  local board storage  →  your Hermes model (only when you ask)
-                     ↘  a copy in Hermes plugin data (only after you let chats read your boards)
+Your Hermes Desktop  →  profile board storage  →  your Hermes model (only when you ask)
+                     ↘  chat reads of that store (only after you permit sharing)
                      ↘  the web, through your Hermes web tools (only when an agent researches)
 ```
 
-- Boards live in Hermes plugin storage on this desktop.
-- **Chats can read my boards** is off until you turn it on in Settings. While it is on, Whiteboard keeps a copy of each board under `plugin-data/whiteboard/` in your Hermes home so the chat tools can read it. The copies live in the plugin data of the profile you are in, and each profile where Whiteboard is installed gets its own when you open Hermes on it. Turning it off deletes the copies in the profile you are in straight away, and in each other profile the next time you open Hermes on it.
-- **Export** writes the one Markdown or CSV file you name in the system save dialog. The page opens the dialog with the Desktop SDK and hands the path to Whiteboard's own backend, which refuses other file types and anything inside your Hermes home.
+- Boards live in the selected profile's backend store. Renderer storage holds UI preferences and retained legacy migration originals, not new canonical boards. Chat links and follow state remain under that profile's plugin-data directory.
+- **Chats can read my boards** is off by default and independent per profile. Turning it off blocks chat tools and context sharing without deleting boards. No mirror copies are made.
+- **Export** writes Markdown or CSV only inside configured roots, never inside Hermes home or to agent-instruction files. Descriptor-relative no-follow opens and atomic replacement prevent symlink swaps from redirecting writes. Roots and their ancestors must have trusted rename permissions: this is not a sandbox against local code that can move already-open directories. Authenticated plugin callers can change the root settings; the system dialog is not an authorization boundary.
 - **Sheets and Data pin notes here inside the app window**, with a browser event between the pages, and only when you click. Nothing is written to disk for it, no backend is called and no model is involved. The notes are added beside what is on the board and never change it. Any other Desktop plugin you have switched on runs in the same window and could send or read such an event.
 - **A linked chat** is remembered as that chat's id on the board. Whiteboard never sends a message to it: **Ask in the linked chat** opens the chat and puts the request in its message box, and nothing goes until you press Enter. To list your chats for linking, the page asks Hermes for their titles. After you send a request from the board, the page listens to that one chat until its answer arrives, and reads the answer from the chat's transcript. It takes only an answer to the request the board wrote, and it stops listening after 30 minutes. Whiteboard's backend also registers Hermes hooks that run at the start and end of every chat turn. They check whether the chat is linked to a board and do nothing else for one that is not. For a linked chat they keep the state of its latest turn and the first line of its answer in `plugin-data/whiteboard/follow.json`, and, while chat access is on, add your unsent board changes to the message you send in that chat. Which chat each board is linked to is kept in `plugin-data/whiteboard/links.json`, ids only.
 - **Kanban** is reached only when you click. Whiteboard's backend runs the `hermes kanban` command, with no shell, to list your boards, create cards and read one board. While the page is open on a board that has Kanban cards, it reads those Kanban boards again about every 25 seconds to show each card's status. Cards are created in Blocked, where Hermes leaves them alone. They are created in Triage, which Hermes works through on its own on your model, only when you tick **Let Hermes start on them**. A card carries the note's text, its owner and due date, a line from its result if it has one, and the board's name. Note text is passed after `--` and on standard input, so it cannot be read as an option.

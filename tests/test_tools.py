@@ -22,7 +22,38 @@ def _package():
 
 
 _package()
-from hermes_whiteboard_under_test import kanban, picked, store, tools  # noqa: E402
+from hermes_whiteboard_under_test import kanban, picked, runs, store, tools  # noqa: E402
+
+
+def test_read_labels_and_quotes_nonperson_items():
+    read = call(tools.whiteboard_read, board="b1abc")
+    assert read["notes"][0].get("origin") == {"kind": "unknown"}
+    assert read["notes"][0]["text"].startswith("> ")
+    assert tools._origin_data({"text": "Typed", "origin": {"kind": "person"}})["text"] == "Typed"
+    assert tools._origin_data({"text": "Typed", "owner": "Agent", "origin": {"kind": "person"}, "influences": ["agent"]})["owner"] == "> Agent"
+
+
+def test_run_folder_requires_existing_profile_and_valid_board(home, monkeypatch):
+    from types import SimpleNamespace
+
+    profile = home / "profiles" / "probe-web"
+    fake = SimpleNamespace(get_profile_dir=lambda name: profile,
+                           profile_exists=lambda name: profile.is_dir())
+    monkeypatch.setitem(sys.modules, "hermes_cli.profiles", fake)
+    assert runs.run_context("probe-web", "b1")["ok"] is False
+    assert not profile.exists()
+    profile.mkdir(parents=True)
+    assert runs.run_context("probe-web", "../outside")["ok"] is False
+    assert runs.run_context("default", "b1")["ok"] is False
+    result = runs.run_context("probe-web", "b1")
+    assert result["ok"] is True
+    assert Path(result["cwd"]).is_dir()
+    assert Path(result["cwd"]).is_relative_to(profile)
+    assert Path(result["cwd"]).name == "b1"
+    outside = home / "outside"
+    outside.mkdir()
+    (Path(result["root"]) / "escape").symlink_to(outside, target_is_directory=True)
+    assert runs.run_context("probe-web", "escape")["ok"] is False
 
 BOARD = {
     "id": "b1abc",
@@ -68,9 +99,49 @@ def test_list_and_read_by_name():
     assert call(tools.whiteboard_read, board="nope")["ok"] is False
 
 
-def test_chat_access_off_blocks_every_tool_and_removes_copies():
+@pytest.mark.parametrize("legacy", [False, True])
+def test_read_bounds_serialized_output_and_projects_fields(monkeypatch, legacy):
+    board = {**BOARD, "name": "😀" * 10000,
+             "sections": [{"id": "s", "title": "x" * 10000, "extra": ["secret"]}],
+             "notes": [{"id": f"n{i}", "text": "\n😀\"" * 400,
+                        "result": "r" * 2000, "extra": {"secret": "x" * 1000},
+                        "origin": {"kind": "agent", "extra": "secret"}}
+                       for i in range(200)]}
+    if legacy:
+        # Legacy notes bypass canonical item validation; exercise the same tool consumer.
+        store.Boards().put(board)
+    else:
+        monkeypatch.setattr(store.Boards, "find", lambda self, ref: board)
+    raw = tools.whiteboard_read({"board": "b1abc"})
+    assert len(raw.encode("utf-8")) <= 64 * 1024
+    read = json.loads(raw)
+    assert read["truncated"] is True
+    assert read["notes"] and len(read["notes"]) < 200
+    assert len(read["name"]) <= 80
+    assert len(read["sections"][0]["title"]) <= 80
+    assert len(read["notes"][0]["text"]) <= 280
+    assert len(read["notes"][0]["result"]) <= 1500
+    assert "extra" not in read["notes"][0]
+    assert "extra" not in read["sections"][0]
+    assert read["notes"][0]["origin"] == {"kind": "agent"}
+    assert "secret" not in raw
+
+
+def test_read_missing_board_response_is_also_bounded(monkeypatch):
+    monkeypatch.setattr(store.Boards, "all", lambda self: [{"name": "😀" * 10000}] * 20)
+    monkeypatch.setattr(store.Boards, "find", lambda self, ref: None)
+    raw = tools.whiteboard_read({"board": "😀" * 100000})
+    assert len(raw.encode("utf-8")) <= 64 * 1024
+    assert json.loads(raw)["truncated"] is True
+
+
+def test_read_reports_no_truncation_for_small_board():
+    assert call(tools.whiteboard_read, board="b1abc")["truncated"] is False
+
+
+def test_chat_access_off_blocks_every_tool_and_preserves_boards():
     store.Boards().set_sharing(False)
-    assert store.Boards().all() == []
+    assert store.Boards().get("b1abc") == BOARD
     assert "Chat access is off" in call(tools.whiteboard_list)["error"]
     assert call(tools.whiteboard_read, board="b1abc")["ok"] is False
     assert call(tools.whiteboard_propose, board="b1abc", summary="x", notes=[{"text": "a", "reason": "b"}])["ok"] is False
@@ -128,14 +199,14 @@ def test_markdown_export_writes_only_md_outside_hermes_home(tmp_path, home):
     outside = tmp_path.parent / f"{tmp_path.name}-out"
     outside.mkdir()
     target = outside / "retro.md"
-    assert picked.write_text(str(target), "# Q4 retro\n", store.hermes_home()) == {"ok": True, "path": str(target), "bytes": 11}
+    assert picked.write_text(str(target), "# Q4 retro\n", store.hermes_home(), roots=[str(outside)]) == {"ok": True, "path": str(target), "bytes": 11}
     assert target.read_text() == "# Q4 retro\n"
-    assert "only writes" in picked.write_text(str(outside / "run.sh"), "x", store.hermes_home())["error"]
-    assert picked.write_text(str(outside / "board.csv"), "a,b\n", store.hermes_home())["ok"] is True
-    assert "Hermes home" in picked.write_text(str(home / "notes.md"), "x", store.hermes_home())["error"]
-    assert picked.write_text("retro.md", "x", store.hermes_home())["ok"] is False
-    assert picked.write_text(str(outside / "missing" / "a.md"), "x", store.hermes_home())["ok"] is False
-    assert picked.write_text(str(target), None, store.hermes_home())["ok"] is False
+    assert "Only non-instruction" in picked.write_text(str(outside / "run.sh"), "x", store.hermes_home(), roots=[str(outside)])["error"]
+    assert picked.write_text(str(outside / "board.csv"), "a,b\n", store.hermes_home(), roots=[str(outside)])["ok"] is True
+    assert "Hermes home" in picked.write_text(str(home / "notes.md"), "x", store.hermes_home(), roots=[str(outside)])["error"]
+    assert picked.write_text("retro.md", "x", store.hermes_home(), roots=[str(outside)])["ok"] is False
+    assert picked.write_text(str(outside / "missing" / "a.md"), "x", store.hermes_home(), roots=[str(outside)])["ok"] is False
+    assert picked.write_text(str(target), None, store.hermes_home(), roots=[str(outside)])["ok"] is False
 
 
 def test_tools_register_with_the_toolset():

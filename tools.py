@@ -44,8 +44,8 @@ def _err(message: str, **extra) -> str:
 
 
 def _not_shared() -> str | None:
-    sharing = Boards().sharing()
-    if sharing["known"] and not sharing["on"]:
+    sharing = Boards(shared=True).sharing()
+    if not sharing["on"]:
         return _err("Chat access is off in Whiteboard. It starts off, and the person turns it on in "
                     "Whiteboard under Settings > Chats can read my boards. Ask them to turn it on if they "
                     "want you to work with their boards.")
@@ -53,7 +53,7 @@ def _not_shared() -> str | None:
 
 
 def _no_board(ref: str) -> str:
-    names = [b.get("name") for b in Boards().all()][:20]
+    names = [b.get("name") for b in Boards(shared=True).all()][:20]
     if not names:
         return _err("No boards are visible yet. The person needs to open Whiteboard in Hermes Desktop and "
                     "turn on Settings > Chats can read my boards; Whiteboard shares its boards with chats "
@@ -78,6 +78,19 @@ def _clean(value, limit: int) -> str:
     return " ".join(str(value or "").split())[:limit]
 
 
+def _origin_data(item: dict) -> dict:
+    """Origin is a label, not a security boundary; non-person strings are quoted data."""
+    origin = item.get("origin") or {}
+    kind = origin.get("kind") if isinstance(origin, dict) else None
+    if kind not in {"person", "agent", "kanban", "suite", "result", "unknown"}:
+        kind = "kanban" if item.get("kanban") else "unknown"
+    out = {**item, "origin": {"kind": kind}}
+    for key in ("text", "title", "result", "section", "owner", "due"):
+        if isinstance(out.get(key), str) and (kind != "person" or item.get("influences") or key == "result"):
+            out[key] = "\n".join("> " + line for line in out[key].splitlines())
+    return out
+
+
 def _reason(item: dict, where: str) -> tuple[str | None, str | None]:
     reason = _clean(item.get("reason"), MAX_REASON)
     return (reason, None) if reason else (None, f"{where}: add a short reason the person can read")
@@ -98,7 +111,7 @@ def whiteboard_list(args: dict, **context) -> str:
     blocked = _not_shared()
     if blocked:
         return blocked
-    boards = Boards().all()
+    boards = Boards(shared=True).all()
     if not boards:
         return _no_board("")
     return json.dumps({
@@ -119,10 +132,11 @@ def whiteboard_list(args: dict, **context) -> str:
 
 READ_SCHEMA = {
     "name": "whiteboard_read",
-    "description": "Read one of the person's Whiteboard boards: its sections and every note with its id, "
+    "description": "Read a bounded view of one of the person's Whiteboard boards: its sections and notes with ids, "
                    "section, owner, due date, whether it is an action item, the status its linked chat last "
-                   "reported, and the result a Hermes agent delivered for it. It also says whether the board is "
-                   "linked to this chat. whiteboard_propose needs the note ids. " + UNTRUSTED,
+                   "reported, and the result a Hermes agent delivered for it. Output is limited to 64 KiB, "
+                   "with per-field caps; truncated is true when fields or items are omitted or shortened. "
+                   "It also says whether the board is linked to this chat. whiteboard_propose needs the note ids. " + UNTRUSTED,
     "parameters": {
         "type": "object",
         "properties": {"board": {"type": "string", "description": "Board id or name from whiteboard_list."}},
@@ -136,19 +150,60 @@ def whiteboard_read(args: dict, **context) -> str:
     if blocked:
         return blocked
     ref = str(args.get("board") or "")
-    board = Boards().find(ref)
+    board = Boards(shared=True).find(ref)
     if not board:
-        return _no_board(ref)
-    return json.dumps({
-        "ok": True,
-        "board": board.get("id"),
-        "name": board.get("name"),
-        "layout": board.get("layout"),
-        "sections": board.get("sections") or [],
-        "notes": board.get("notes") or [],
-        "linked_to_this_chat": _linked_here(board, context),
-        "note": UNTRUSTED,
-    }, ensure_ascii=False)
+        missing = json.loads(_no_board(ref[:200]))
+        names = missing.get("boards", [])
+        missing["boards"] = [name[:MAX_TITLE] if isinstance(name, str) else None for name in names]
+        missing["truncated"] = len(ref) > 200 or names != missing["boards"]
+        return json.dumps(missing, ensure_ascii=True)
+    # Cap the serialized UTF-8 result, not just source text (quotes/newlines expand).
+    truncated = False
+
+    def text(value, limit):
+        nonlocal truncated
+        if not isinstance(value, str):
+            truncated |= value is not None
+            return None
+        truncated |= len(value) > limit
+        return value[:limit]
+
+    def project(item):
+        nonlocal truncated
+        caps = {"id": 200, "text": MAX_TEXT, "title": MAX_TITLE,
+                "result": MAX_RESULT_TEXT, "section": MAX_TITLE, "owner": 40,
+                "due": 40, "label": 40, "sticker": 40, "status": 120}
+        if not isinstance(item, dict):
+            truncated = True
+            return {}
+        # Quote untrusted data before capping, so added quote markers count too.
+        safe = _origin_data({key: value for key, value in item.items()
+                             if key in {*caps, "origin", "influences", "kanban"}})
+        out = {key: text(safe[key], cap) for key, cap in caps.items() if key in safe}
+        out["origin"] = safe["origin"]
+        if isinstance(item.get("action"), bool):
+            out["action"] = item["action"]
+        truncated |= bool(item.keys() - {*caps, "origin", "action"})
+        return out
+
+    result = {"ok": True, "board": text(board.get("id"), 200),
+              "name": text(board.get("name"), MAX_TITLE),
+              "layout": text(board.get("layout"), 40), "sections": [], "notes": [],
+              "linked_to_this_chat": _linked_here(board, context),
+              "note": UNTRUSTED, "truncated": False}
+
+    def serialize():
+        return json.dumps(result, ensure_ascii=True)
+
+    for key in ("sections", "notes"):
+        for item in board.get(key) or []:
+            result[key].append(project(item))
+            if len(serialize().encode("utf-8")) > 64 * 1024:
+                result[key].pop()
+                truncated = True
+                break
+    result["truncated"] = bool(truncated)
+    return serialize()
 
 
 # --- whiteboard_propose ---------------------------------------------------------------------------
@@ -206,7 +261,7 @@ def whiteboard_propose(args: dict, **context) -> str:
     if blocked:
         return blocked
     ref = str(args.get("board") or "")
-    board = Boards().find(ref)
+    board = Boards(shared=True).find(ref)
     if not board:
         return _no_board(ref)
     summary = _clean(args.get("summary"), 200)
