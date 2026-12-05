@@ -25,12 +25,13 @@ _MAX_INBOX = 50
 def data_dir() -> Path:
     try:
         from plugins.plugin_storage import plugin_data_dir
-        return plugin_data_dir("whiteboard")
+        path = plugin_data_dir("whiteboard")
     except Exception:
         home = Path(os.environ.get("HERMES_HOME") or Path.home() / ".hermes")
         path = home / "plugin-data" / "whiteboard"
-        path.mkdir(parents=True, exist_ok=True)
-        return path
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path.chmod(0o700)
+    return path
 
 
 def hermes_home() -> Path:
@@ -159,6 +160,7 @@ class Boards:
         except FileExistsError:
             pass
         fd = picked._directory(self.dir, stack, parent, [name])
+        os.fchmod(fd, 0o700)
         if self.custom:
             marker = ".whiteboard-store"
             try:
@@ -311,7 +313,8 @@ class Inbox:
 
     def __init__(self, root: Path | None = None):
         self.dir = (root or data_dir()) / "inbox"
-        self.dir.mkdir(parents=True, exist_ok=True)
+        self.dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.dir.chmod(0o700)
 
     def put(self, entry: dict) -> None:
         if not ENTRY_ID.fullmatch(str(entry.get("id", ""))):
