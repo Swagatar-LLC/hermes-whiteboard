@@ -50,7 +50,7 @@ A desktop plugin installed from the command line starts switched off. Open **Cap
 
 Boards belong to the selected connection and profile, not the Desktop installation. The backend must be available; otherwise the page is read-only. Planning and Ask use tool-less model calls. Research uses a separately configured, pre-existing web-only agent profile.
 
-**Settings › Storage** selects an existing external board directory and export roots. Blank board storage uses the profile's `plugin-data/whiteboard/boards/`. Changing a nonempty store is refused without moving files. Export roots are empty by default, so exports initially refuse.
+**Settings › Storage** selects an existing external parent directory and export roots. Custom boards use an owned `hermes-whiteboard/` child with a `.whiteboard-store` marker; unrelated JSON files are never adopted. Blank storage uses the profile's `plugin-data/whiteboard/boards/`. Existing custom-store files are preserved in place, not automatically moved into the new child. Changing a nonempty store is refused without moving files. Roots must be narrow, outside Hermes state and dot-directories, never `/` or your home. Export roots start empty, so exports initially refuse.
 
 On an empty store, **Move N boards into profile …** migrates legacy Desktop boards only after a click. Every board and the old agent-profile preference are read back before marking migration verified. Originals remain in renderer storage, with additional `migrated.` backups; failed or interrupted migration can be retried. Old chat-mirror files are preserved as hidden `.legacy-*.json` siblings before their canonical replacements are written. Do not clear renderer storage until migration is verified. Unsaved edits after backend failure remain only in memory: retry before closing Desktop.
 
@@ -72,12 +72,13 @@ On an empty store, **Move N boards into profile …** migrates legacy Desktop bo
 
 Nothing runs until you click.
 
-- **Laying out a board, grouping notes, unpacking a result and the final brief** each start one hidden Hermes session. They are told to use no tools.
-- **Hand to Hermes, Run the route and Ask** start hidden Hermes sessions that may use your Hermes tools, mainly web search and page reading. Each agent is told not to send messages, write files, run commands or schedule anything. If one uses such a tool anyway, its result card says which.
-- **Approval prompts inside these sessions are denied automatically,** because nobody could see them.
-- **Budgets.** An agent stops after 4 minutes or 24 tool calls. At most three run at once. Every run has a Stop button.
-- Hermes gives plugins no way to delete sessions, so these stay hidden in your session store.
-- **Which model does the work.** Settings has a **Planning model** (laying out, grouping, unpacking, the brief) and an **Agent model** (Hand to Hermes, Run the route, Ask). Both start on "Hermes default", which sends nothing extra, so your Hermes default model does everything. Pick another and Whiteboard names that model when it creates the session. The list holds the models Hermes says you are signed in to. Sign-in and keys stay in Hermes and never reach the plugin.
+- **Laying out, grouping, unpacking, the final brief and Ask** use tool-less `llm.oneshot` calls, never agent sessions. The host chooses the planning model; the legacy planning-model preference is not applied.
+- **Hand to Hermes and Run the route** create visible sessions in a dedicated web-only profile. Both the advertised and assembled tool lists must be verified. Later tool-bearing session updates are rechecked. Sessions whose tool-progress mode is disabled, unknown or unsupported refuse before the prompt is sent.
+- **Approval prompts inside these sessions are denied automatically.** This is supplementary; the tool grant is the enforcing boundary.
+- **Budgets.** An agent stops after 4 minutes or 24 observed tool calls. At most three run at once. Every run has a Stop button.
+- Runs stay visible until archived from the board. Failed preflights are archived automatically; successful runs require manual archival.
+- **Which model does the work.** The Agent model applies to research sessions. Sign-in and keys stay in Hermes and never reach the plugin.
+- **Web leakage remains possible.** URL tripwires inspect whole extraction URLs, encoded chunks and board-text matches, with an eight-distinct-host cap per run. Detection is best-effort and after tool start: it cannot retract an in-flight fetch, prevent search-query leakage or catch every encoding. Non-person notes require consent; provenance is not authenticated against a local process that can rewrite board storage.
 - **No silent fallback.** If Hermes cannot use a model you picked, that run stops and says so. It is not retried on your default. A result done by a picked model says which one at the bottom of its card.
 
 Model calls apply normal usage costs, and each model is billed by its own provider.
