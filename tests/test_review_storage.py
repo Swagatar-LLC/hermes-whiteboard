@@ -76,3 +76,21 @@ def test_store_rejects_home_root_and_unmarked_nonempty_directory(home, tmp_path)
     store.set_settings({'boardStore': str(base), 'exportRoots': [], 'agentProfile': 'web-agent'})
     with pytest.raises(ValueError):
         store.Boards().all()
+
+
+@pytest.mark.parametrize('name', ['HERMES.md', 'SKILL.md', 'copilot-instructions.md', '.github/rules.md', '.claude/commands/a.md', 'nested/.cursor/rules/a.md'])
+def test_export_instruction_paths_refused(home, tmp_path, name):
+    root = tmp_path / 'exports'
+    target = root / name
+    target.parent.mkdir(parents=True)
+    assert not picked.write_text(str(target), 'bad', home, roots=[root])['ok']
+    assert not target.exists()
+
+
+def test_export_broad_roots_and_home_dotdirs_refused(home, tmp_path):
+    target = tmp_path / 'notes.md'
+    for root in (Path('/'), Path.home(), home.parent.parent):
+        assert not picked.write_text(str(target), 'bad', home, roots=[root])['ok']
+    hidden = Path.home() / '.claude' / 'commands'
+    hidden.mkdir(parents=True)
+    assert not picked.write_text(str(hidden / 'notes.md'), 'bad', home, roots=[hidden])['ok']

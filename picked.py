@@ -16,7 +16,7 @@ import stat
 
 WRITE_SUFFIXES = (".md", ".csv")
 MAX_WRITE_BYTES = 8 * 1024 * 1024
-_FORBIDDEN = {"agents.md", "claude.md", "soul.md", ".cursorrules", "gemini.md"}
+_FORBIDDEN = {"agents.md", "claude.md", "soul.md", ".cursorrules", "gemini.md", "hermes.md", "skill.md", "copilot-instructions.md"}
 
 
 class _Refused(ValueError):
@@ -75,6 +75,10 @@ def _directory(path: Path, stack: ExitStack, start=None, parts=None, forbidden=(
 
 
 def _external_directory(path, home, stack):
+    # Shared ancestors of HOME are infrastructure, not export destinations.
+    common = Path(os.path.commonpath([path, Path.home()]))
+    if any(part.startswith(".") for part in path.relative_to(common).parts):
+        raise _Refused("Custom roots cannot be inside dot-directories")
     fd = _directory(path, stack, forbidden=_protected_ids(home))
     identity = _identity(fd)
     # Reject aliases of broad roots and ancestors of protected state too.
@@ -109,11 +113,13 @@ def write_text(raw, text, home: Path | None = None, roots=None) -> dict:
                 raise _Refused("Whiteboard never exports inside the Hermes home folder.")
         with ExitStack() as stack:
             forbidden = _protected_ids(home)
-            opened = [(root, _directory(root, stack, forbidden=forbidden)) for root in configured]
+            opened = [(root, _external_directory(root, home, stack)) for root in configured]
             matches = [(root, fd) for root, fd in opened if path != root and path.is_relative_to(root)]
             if not matches:
                 raise _Refused("The export must be inside a configured root.")
             root, root_fd = max(matches, key=lambda item: len(item[0].parts))
+            if any(part.startswith(".") for part in path.relative_to(root).parts):
+                raise _Refused("Exports cannot target dot-directories or hidden files")
             parent = _directory(path.parent, stack, root_fd, path.relative_to(root).parts[:-1], forbidden=forbidden)
             temporary = ".whiteboard-" + secrets.token_hex(16) + ".tmp"
             fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=parent)
