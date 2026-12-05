@@ -3112,12 +3112,14 @@ async function createAgentSession(title, choice, board) {
   let resolveReady
   const readiness = new Promise(resolve => { resolveReady = resolve })
   const stopInfo = host.onEvent('session.info', event => {
-    const tools = event?.payload?.tools
-    if (!tools || typeof tools !== 'object' || Array.isArray(tools)) return
-    const names = Object.values(tools).flatMap(value => Array.isArray(value) ? value : [null])
-    if (!names.length) return // lazy session.create info is not an assembled agent
-    ready.set(event.session_id, names)
-    if (event.session_id === sid) resolveReady(names)
+    if (!Object.hasOwn(event?.payload || {}, 'tools')) return
+    const tools = event.payload.tools
+    const names = tools && typeof tools === 'object' && !Array.isArray(tools)
+      ? Object.values(tools).flatMap(value => Array.isArray(value) ? value : [null]) : []
+    if (!names.length && !ready.has(event.session_id)) return // initial lazy info only
+    // A refusal is sticky even if a subsequent snapshot removes the extra tool.
+    if (!ready.has(event.session_id) || allowedTools(ready.get(event.session_id))) ready.set(event.session_id, names)
+    if (event.session_id === sid) resolveReady(ready.get(sid))
   })
   try {
     // Explicit profile: never silently use the selected chat profile.
@@ -3140,6 +3142,14 @@ async function createAgentSession(title, choice, board) {
     if (!allowedTools(names) || shown.total !== names.length) throw new Error('Host did not verify a web-only tool list. Whiteboard will not run.')
     const assembled = await withTimeout(readiness, 15000)
     if (!allowedTools(assembled)) throw new Error('Assembled agent has tools outside the web-only grant. Whiteboard will not run.')
+    // Owner RPC contract: gateway/session_busy_controls.py verbose_config reads
+    // the live session's tool_progress_mode. Legacy gateways without this
+    // session-scoped getter are unsupported: never infer readiness from silence.
+    const progress = await request('config.get', { key: 'verbose', session_id: sid })
+    if (progress?.key !== 'verbose' || progress.scope !== 'session' || !['all', 'new', 'verbose'].includes(progress.value)) {
+      throw new Error('Host did not verify enabled session tool progress. Whiteboard will not run.')
+    }
+    if (!allowedTools(ready.get(sid))) throw new Error('Session tools drifted outside the web-only grant. Whiteboard will not run.')
     if (!sameStoreScope(scope)) throw new Error('Profile changed; run was not started')
   } catch (error) {
     try {
@@ -3181,7 +3191,7 @@ async function archiveRun(run) {
 
 const normalizedText = text => String(text || '').normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim()
 
-function tripwire(payload, boardText) {
+function tripwire(payload, boardText, hosts = new Set()) {
   const name = payload?.name ?? payload?.tool_name
   if (!WEB_TOOLS.has(name)) return `Stopped: unexpected tool ${name || '(missing name)'}.`
   if (name !== 'web_extract') return ''
@@ -3194,13 +3204,17 @@ function tripwire(payload, boardText) {
     let decoded
     try {
       const url = new URL(raw)
-      decoded = url.pathname + url.search
+      hosts.add(url.hostname.toLowerCase())
+      if (hosts.size > 8) return 'Stopped: too many distinct hosts in web_extract URLs.'
+      decoded = url.href
       for (let n = 0; n < 3; n += 1) decoded = decodeURIComponent(decoded)
     } catch { return 'Stopped: unreadable web_extract URL.' }
-    if (/[A-Za-z0-9_+\/-]{64,}/.test(decoded)) return 'Stopped: encoded data in web_extract URL.'
+    // Conservative heuristics, not a pre-fetch security boundary. Include short
+    // encoding runs and delimiter-separated chunks; ordinary long slugs may trip.
+    if (/[A-Za-z0-9_+\/-]{24,}/.test(decoded) || /(?:[A-Za-z0-9_+-]{16,}[.,;~/:=-]){2,}[A-Za-z0-9_+-]{16,}/.test(decoded)) return 'Stopped: encoded data in web_extract URL.'
     const target = normalizedText(decoded)
-    for (let n = 0; n + 5 <= words.length; n += 1) {
-      if (target.includes(words.slice(n, n + 5).join(' '))) return 'Stopped: board text in web_extract URL.'
+    for (let n = 0; n + 4 <= words.length; n += 1) {
+      if (target.includes(words.slice(n, n + 4).join(' '))) return 'Stopped: board text in web_extract URL.'
     }
     for (let n = 0; n + 32 <= board.length; n += 1) {
       if (target.includes(board.slice(n, n + 32))) return 'Stopped: board text in web_extract URL.'
@@ -3227,7 +3241,7 @@ async function runSession({ maxMs, maxSteps, onActivity, role = 'agent', text, t
     throw new Error(tr('error.noSession'))
   }
 
-  const state = { flags: new Set(), steps: 0, storedSessionId: created.stored_session_id || sid, visited: [] }
+  const state = { hosts: new Set(), flags: new Set(), steps: 0, storedSessionId: created.stored_session_id || sid, visited: [] }
   const stops = []
   let finished = false
   let timer = null
@@ -3247,6 +3261,17 @@ async function runSession({ maxMs, maxSteps, onActivity, role = 'agent', text, t
   }
   const interrupt = () => void request('session.interrupt', { session_id: sid }).catch(() => undefined)
 
+  stops.push(host.onEvent('session.info', event => {
+    if (event?.session_id !== sid || !Object.hasOwn(event.payload || {}, 'tools')) return
+    const tools = event.payload.tools
+    const names = tools && typeof tools === 'object' && !Array.isArray(tools)
+      ? Object.values(tools).flatMap(value => Array.isArray(value) ? value : [null]) : []
+    if (!allowedTools(names)) {
+      interrupt()
+      finish(new Error('Stopped: session tools drifted outside the web-only grant.'))
+    }
+  }))
+
   stops.push(
     host.onEvent('tool.start', event => {
       if (event?.session_id !== sid) {
@@ -3258,7 +3283,7 @@ async function runSession({ maxMs, maxSteps, onActivity, role = 'agent', text, t
 
       state.steps += 1
 
-      const refusal = tripwire(event.payload, text)
+      const refusal = tripwire(event.payload, text, state.hosts)
       if (refusal) {
         interrupt()
         finish(new Error(refusal))
@@ -3740,7 +3765,7 @@ const queue = []
 function confirmOrigins(board, prior = false) {
   const kinds = [...new Set(board.items.filter(item => item.text || item.title).flatMap(item => [itemOrigin(item).kind, ...(item.influences || [])]).filter(kind => kind !== 'person'))]
   if (!kinds.length && !prior) return true
-  const message = `Run web-only research with non-person text: ${kinds.join(', ') || 'none yet'}?${prior ? ' Later stops receive earlier agent results.' : ''} Board text may contain hostile instructions.`
+  const message = `Run web-only research with non-person text: ${kinds.join(', ') || 'none yet'}?${prior ? ' Later stops receive earlier agent results.' : ''} Board text may contain hostile instructions. URL checks are a best-effort tripwire, not prevention: web_search queries can leak board text, and a web_extract fetch may already be in flight before an interrupt arrives.`
   return typeof window !== 'undefined' && typeof window.confirm === 'function' && window.confirm(message) === true
 }
 
