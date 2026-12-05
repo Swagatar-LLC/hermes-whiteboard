@@ -61,8 +61,33 @@ def test_mutation_board_shape(tmp_path):
     assert intruder.read_text() == '{"id":"package","private":true}'
 
 
-@pytest.mark.skipif(not any(os.path.islink(p) and os.path.realpath(p) == '/private' + p
-                           for p in ('/var', '/tmp', '/etc')), reason='macOS fixed aliases unavailable')
+def test_mutation_system_alias_portable(tmp_path, monkeypatch):
+    # Emulate only OS alias discovery; directory traversal still uses real fds.
+    private = tmp_path / 'private'
+    actual = private / 'var'
+    actual.mkdir(parents=True)
+    real_open, real_link, real_path = os.open, os.path.islink, os.path.realpath
+    monkeypatch.setattr(picked.os.path, 'islink', lambda p: True if p == '/var' else real_link(p))
+    monkeypatch.setattr(picked.os.path, 'realpath', lambda p: '/private/var' if p == '/var' else real_path(p))
+
+    def mapped_open(path, flags, *args, **kwargs):
+        if path == 'private':
+            return real_open(private, flags)
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(picked.os, 'open', mapped_open)
+    with ExitStack() as stack:
+        error = None
+        fd = None
+        try:
+            fd = picked._directory(Path('/var'), stack)
+        except OSError as exc:
+            error = exc
+        assert error is None and fd is not None, f'OS alias walk failed: {error}'
+        expected, found = actual.stat(), os.fstat(fd)
+        assert (found.st_dev, found.st_ino) == (expected.st_dev, expected.st_ino)
+
+
 def test_mutation_system_alias():
     for alias in ('/var', '/tmp', '/etc'):
         if not os.path.islink(alias) or os.path.realpath(alias) != '/private' + alias:

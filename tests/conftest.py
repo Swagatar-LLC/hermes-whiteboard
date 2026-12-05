@@ -11,6 +11,7 @@ import pytest
 @pytest.fixture(autouse=True)
 def disposable_config(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path / "user"))
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "user" / ".hermes"))
 
     def path():
         return Path(os.environ["HERMES_HOME"]) / "config.yaml"
