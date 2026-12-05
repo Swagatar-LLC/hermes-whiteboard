@@ -41,3 +41,38 @@ def test_case_alias_stale_config_cannot_read_protected_files(home):
     with pytest.raises(ValueError):
         store.Boards().get('auth')
     assert json.loads((home / 'auth.json').read_text()) == {'secret': 'sentinel'}
+
+
+def test_custom_store_uses_owned_subdirectory(home, tmp_path):
+    base = tmp_path / 'project'
+    base.mkdir()
+    package = base / 'package.json'
+    package.write_text('{"private":true}')
+    store.set_settings({'boardStore': str(base), 'exportRoots': [], 'agentProfile': 'web-agent'})
+    boards = store.Boards()
+    assert boards.get('package') is None
+    assert not boards.remove('package')
+    assert package.read_text() == '{"private":true}'
+    assert boards.put({'id': 'b1', 'items': []})
+    assert boards.dir == base / 'hermes-whiteboard'
+    assert (boards.dir / '.whiteboard-store').read_text() == 'hermes-whiteboard:1\n'
+    intruder = boards.dir / 'package.json'
+    intruder.write_text('{"private":true}')
+    assert boards.get('package') is None
+    assert not boards.remove('package')
+    with pytest.raises(ValueError):
+        boards.put({'id': 'package', 'items': []})
+    assert intruder.read_text() == '{"private":true}'
+
+
+def test_store_rejects_home_root_and_unmarked_nonempty_directory(home, tmp_path):
+    for base in (Path.home(), Path('/')):
+        with pytest.raises(ValueError):
+            store.set_settings({'boardStore': str(base), 'exportRoots': [], 'agentProfile': 'web-agent'})
+    base = tmp_path / 'project'
+    owned = base / 'hermes-whiteboard'
+    owned.mkdir(parents=True)
+    (owned / 'unrelated.json').write_text('{}')
+    store.set_settings({'boardStore': str(base), 'exportRoots': [], 'agentProfile': 'web-agent'})
+    with pytest.raises(ValueError):
+        store.Boards().all()

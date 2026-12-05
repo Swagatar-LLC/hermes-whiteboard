@@ -74,6 +74,21 @@ def _directory(path: Path, stack: ExitStack, start=None, parts=None, forbidden=(
     return fd
 
 
+def _external_directory(path, home, stack):
+    fd = _directory(path, stack, forbidden=_protected_ids(home))
+    identity = _identity(fd)
+    # Reject aliases of broad roots and ancestors of protected state too.
+    for root in [Path.home(), *_protected(home)]:
+        for ancestor in (root, *root.parents):
+            try:
+                info = ancestor.stat()
+            except FileNotFoundError:
+                continue
+            if identity == (info.st_dev, info.st_ino):
+                raise _Refused("Custom roots must be narrow and outside Hermes home")
+    return fd
+
+
 def write_text(raw, text, home: Path | None = None, roots=None) -> dict:
     """Refuse by default; never follow directory or destination symlinks."""
     try:

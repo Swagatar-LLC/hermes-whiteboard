@@ -21,7 +21,7 @@ def test_profiles_settings_and_custom_store(profile, tmp_path, monkeypatch):
     assert store.settings() == wanted
     value = {"id": "b1", "items": [], "name": "Profile one"}
     assert store.Boards().put(value)
-    assert json.loads((custom / "b1.json").read_text()) == value
+    assert json.loads((custom / "hermes-whiteboard" / "b1.json").read_text()) == value
     with pytest.raises(ValueError, match="no files were moved"):
         store.set_settings({**wanted, "boardStore": ""})
     second = profile / "profiles" / "other"

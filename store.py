@@ -80,7 +80,7 @@ def set_settings(value: dict) -> dict:
             if any(path.is_relative_to(root) for root in picked._protected(hermes_home())):
                 raise ValueError("Custom storage and export roots must be outside Hermes home")
             with ExitStack() as stack:
-                picked._directory(path, stack, forbidden=picked._protected_ids(hermes_home()))
+                picked._external_directory(path, hermes_home(), stack)
         except (ValueError, OSError) as error:
             raise InvalidSettings(str(error)) from None
     current = settings()
@@ -144,23 +144,37 @@ class Boards:
     def __init__(self, root: Path | None = None, *, shared: bool = False):
         self.root = root or data_dir()
         custom = settings()["boardStore"] if root is None else ""
-        self.dir = _picked()._path(custom) if custom else self.root / "boards"
+        self.base = _picked()._path(custom) if custom else self.root
+        self.dir = self.base / ("hermes-whiteboard" if custom else "boards")
         self.custom = bool(custom)
         self.shared = shared
         self.settings_path = self.root / "sharing.json"
 
     def _directory(self, stack):
         picked = _picked()
+        parent = picked._external_directory(self.base, hermes_home(), stack) if self.custom else picked._directory(self.root, stack)
+        name = "hermes-whiteboard" if self.custom else "boards"
+        try:
+            os.mkdir(name, mode=0o700, dir_fd=parent)
+        except FileExistsError:
+            pass
+        fd = picked._directory(self.dir, stack, parent, [name])
         if self.custom:
-            if any(self.dir.is_relative_to(p) for p in picked._protected(hermes_home())):
-                raise ValueError("Board store must be outside Hermes home")
-        else:
-            parent = picked._directory(self.root, stack)
+            marker = ".whiteboard-store"
             try:
-                os.mkdir("boards", mode=0o700, dir_fd=parent)
-            except FileExistsError:
-                pass
-        return picked._directory(self.dir, stack, forbidden=picked._protected_ids(hermes_home()) if self.custom else ())
+                raw = os.open(marker, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+            except FileNotFoundError:
+                if os.listdir(fd):
+                    raise ValueError("Custom board directory is not an owned whiteboard store")
+                raw = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd)
+                with os.fdopen(raw, "w") as stream:
+                    stream.write("hermes-whiteboard:1\n")
+            else:
+                import stat
+                with os.fdopen(raw, "r") as stream:
+                    if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode) or stream.read(64) != "hermes-whiteboard:1\n":
+                        raise ValueError("Invalid whiteboard store marker")
+        return fd
 
     def _read(self, fd, name):
         import stat
@@ -170,7 +184,8 @@ class Boards:
                 if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
                     return None
                 value = json.load(stream)
-            if isinstance(value, dict):
+            if (isinstance(value, dict) and value.get("id") == name[:-5]
+                    and (isinstance(value.get("items"), list) or isinstance(value.get("notes"), list))):
                 return projection(value) if self.shared else value
         except (OSError, ValueError):
             return None
@@ -199,8 +214,8 @@ class Boards:
 
             try:
                 mode = os.stat(name, dir_fd=parent, follow_symlinks=False).st_mode
-                if not stat.S_ISREG(mode):
-                    raise ValueError("Board destination must be a regular file")
+                if not stat.S_ISREG(mode) or old is None:
+                    raise ValueError("Board destination must be an existing board regular file")
             except FileNotFoundError:
                 pass
             if old is not None and "items" not in old and "items" in board:
@@ -249,6 +264,8 @@ class Boards:
         from contextlib import ExitStack
         with ExitStack() as stack:
             fd = self._directory(stack)
+            if self._read(fd, f"{bid}.json") is None:
+                return False
             try:
                 os.unlink(f"{bid}.json", dir_fd=fd)
                 return True
