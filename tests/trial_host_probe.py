@@ -51,6 +51,9 @@ def main():
         js = (plugin / "desktop/plugin.js").read_bytes()
         assert hashlib.sha256(js).hexdigest() == digest
         assert b"title, toolsets: ['web']," in js, "frozen plugin lacks explicit web pick"
+        print(run("node", "--test", "--test-name-pattern", "T2", "tests/board.test.mjs",
+                  extra={"WHITEBOARD_TEST_SOURCE": str(plugin / "desktop/plugin.js")}))
+        print(f"VERIFIED: frozen artifact {sha}, plugin.js sha256 {digest}, T2 regression sets")
         profile.mkdir(exist_ok=True)
         config = profile / "config.yaml"
         config.write_text("plugins:\n  enabled: []\nmcp_servers: {}\n")

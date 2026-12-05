@@ -119,8 +119,33 @@ the run stopped when:
 - the tool name is missing or not in the allowlist;
 - a `web_extract` event has no readable URL args (fail closed; k4 reports if the host's
   default progress mode hides args, which would make tier 1 unusable);
-- a `web_extract` URL's decoded path or query contains a 5-word shingle or 32-char run of
-  normalized board text, or an encoded blob ≥ 64 chars.
+- a `web_extract` URL is malformed or cannot be percent-decoded (three passes);
+- more than eight distinct hostnames have been seen in extraction URLs in this run;
+- the whole decoded URL (including hostname, userinfo and fragment, not just path/query)
+  contains a 4-word shingle or 32-character run of normalized board text. Normalization
+  is NFKC, lowercase, non-letter/non-number runs replaced with one space, then trimmed;
+- the decoded URL minus its HTTP(S) scheme contains any of these T2 encoding patterns:
+  - a separator-free `[A-Za-z0-9+]` run of at least 24 characters;
+  - three or more `[A-Za-z0-9+]` chunks of at least 16 characters each, separated by
+    one character from `.,;~/:=_-` (hyphen and underscore terminate chunks);
+  - one classified token of at least 16 characters, or at least two classified tokens.
+    Tokens split at every non-ASCII-alphanumeric character. A token must have at least
+    six characters and either be hex with both a digit and a hex letter, or contain
+    uppercase and lowercase letters with at least three adjacent class changes
+    (uppercase/lowercase/digit). Repeated `CapitalizedWords` CamelCase is excluded
+    from the mixed-case branch;
+  - three or more hex tokens of at least six characters each, even without both a digit
+    and a letter;
+- at least three **distinct** board content words appear as whole normalized URL words
+  (scheme removed), with at least one marked word. Content words have at least two
+  characters and exclude `the and for with from that this are was were is in on of to a
+  an at by or as be it its our new`. Marked words contain an ASCII digit or were written
+  with a Unicode uppercase letter in the NFKC board text, including sentence starts.
+
+Wren selected T2 on 2026-12-05; search-result provenance exemptions (T3) are deferred.
+These are conservative heuristics, not an exfiltration boundary: single short secrets
+such as `alpha7731` can pass, while named-entity research or opaque benign identifiers
+can trip. No URL is exempt merely because search returned it.
 
 `web_search` queries naturally carry note text; they are not tripped. They reach the search
 provider, not an arbitrary host. Events are not guaranteed delivered (k1 §6), hence secondary.

