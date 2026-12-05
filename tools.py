@@ -78,6 +78,19 @@ def _clean(value, limit: int) -> str:
     return " ".join(str(value or "").split())[:limit]
 
 
+def _origin_data(item: dict) -> dict:
+    """Origin is a label, not a security boundary; non-person strings are quoted data."""
+    origin = item.get("origin") or {}
+    kind = origin.get("kind") if isinstance(origin, dict) else None
+    if kind not in {"person", "agent", "kanban", "suite", "result", "unknown"}:
+        kind = "kanban" if item.get("kanban") else "unknown"
+    out = {**item, "origin": {"kind": kind}}
+    for key in ("text", "title", "result", "section", "owner", "due"):
+        if isinstance(out.get(key), str) and (kind != "person" or item.get("influences") or key == "result"):
+            out[key] = "\n".join("> " + line for line in out[key].splitlines())
+    return out
+
+
 def _reason(item: dict, where: str) -> tuple[str | None, str | None]:
     reason = _clean(item.get("reason"), MAX_REASON)
     return (reason, None) if reason else (None, f"{where}: add a short reason the person can read")
@@ -144,8 +157,8 @@ def whiteboard_read(args: dict, **context) -> str:
         "board": board.get("id"),
         "name": board.get("name"),
         "layout": board.get("layout"),
-        "sections": board.get("sections") or [],
-        "notes": board.get("notes") or [],
+        "sections": [_origin_data(s) for s in board.get("sections") or []],
+        "notes": [_origin_data(n) for n in board.get("notes") or []],
         "linked_to_this_chat": _linked_here(board, context),
         "note": UNTRUSTED,
     }, ensure_ascii=False)

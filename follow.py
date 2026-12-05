@@ -106,7 +106,14 @@ def _change_line(change: dict) -> str:
     kind = change.get("kind")
     text = _clean(change.get("text"), 200)
     note = _clean(change.get("id"), 60)
-    extra = "".join(f", {key}: {_clean(change.get(key), 40)}" for key in ("owner", "due") if change.get(key))
+    origin = change.get("origin") or {}
+    source = origin.get("kind") if isinstance(origin, dict) else None
+    if source not in {"person", "agent", "kanban", "suite", "result", "unknown"}:
+        source = "unknown"
+    influences = [k for k in change.get("influences", []) if k in {"agent", "kanban", "suite", "result", "unknown"}]
+    extra = f" [origin: {source}]" + (f" [influences: {', '.join(influences)}]" if influences else "") + "".join(f", {key}: {_clean(change.get(key), 40)}" for key in ("owner", "due") if change.get(key))
+    if (source != "person" or influences) and text:
+        text = "> " + text
     if change.get("action"):
         extra += ", marked as an action item"
     if kind == "added" and text:
@@ -114,7 +121,7 @@ def _change_line(change: dict) -> str:
     if kind == "changed" and text:
         return f'- changed a note (id {note}), it now reads: "{text}"{extra}'
     if kind == "removed" and text:
-        return f'- removed a note: "{text}"'
+        return f'- removed a note: "{text}"{extra}'
     return ""
 
 

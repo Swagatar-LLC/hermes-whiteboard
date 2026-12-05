@@ -22,7 +22,38 @@ def _package():
 
 
 _package()
-from hermes_whiteboard_under_test import kanban, picked, store, tools  # noqa: E402
+from hermes_whiteboard_under_test import kanban, picked, runs, store, tools  # noqa: E402
+
+
+def test_read_labels_and_quotes_nonperson_items():
+    read = call(tools.whiteboard_read, board="b1abc")
+    assert read["notes"][0].get("origin") == {"kind": "unknown"}
+    assert read["notes"][0]["text"].startswith("> ")
+    assert tools._origin_data({"text": "Typed", "origin": {"kind": "person"}})["text"] == "Typed"
+    assert tools._origin_data({"text": "Typed", "owner": "Agent", "origin": {"kind": "person"}, "influences": ["agent"]})["owner"] == "> Agent"
+
+
+def test_run_folder_requires_existing_profile_and_valid_board(home, monkeypatch):
+    from types import SimpleNamespace
+
+    profile = home / "profiles" / "probe-web"
+    fake = SimpleNamespace(get_profile_dir=lambda name: profile,
+                           profile_exists=lambda name: profile.is_dir())
+    monkeypatch.setitem(sys.modules, "hermes_cli.profiles", fake)
+    assert runs.run_context("probe-web", "b1")["ok"] is False
+    assert not profile.exists()
+    profile.mkdir(parents=True)
+    assert runs.run_context("probe-web", "../outside")["ok"] is False
+    assert runs.run_context("default", "b1")["ok"] is False
+    result = runs.run_context("probe-web", "b1")
+    assert result["ok"] is True
+    assert Path(result["cwd"]).is_dir()
+    assert Path(result["cwd"]).is_relative_to(profile)
+    assert Path(result["cwd"]).name == "b1"
+    outside = home / "outside"
+    outside.mkdir()
+    (Path(result["root"]) / "escape").symlink_to(outside, target_is_directory=True)
+    assert runs.run_context("probe-web", "escape")["ok"] is False
 
 BOARD = {
     "id": "b1abc",

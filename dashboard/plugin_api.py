@@ -50,6 +50,11 @@ def _kanban():
 router = APIRouter()
 
 
+@router.post("/runs/context")
+def run_context(body: dict = Body(...)) -> dict:
+    return _load("hermes_whiteboard_runs", "runs.py").run_context(body.get("profile"), body.get("board"))
+
+
 @router.get("/inbox")
 def inbox() -> dict:
     store = _store()
