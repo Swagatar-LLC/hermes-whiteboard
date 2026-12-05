@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parent.parent
 JS = ROOT / 'desktop/plugin.js'
 # Each variant removes one coherent enforcing boundary from the real source.
 MUTATIONS = [
+    ('explicit-web-pick', "title, toolsets: ['web'],", 'title,', 'explicit web pick'),
     ('tier-zero', "if (role === 'planning')", 'if (false)', 'tier zero:'),
     ('ask-tier', "role: 'planning',\n      text: askPrompt", "role: 'agent',\n      text: askPrompt", 'tier zero:'),
     ('profile', 'sessionParams({ profile, title,', "sessionParams({ profile: 'default', title,", 'missing dedicated profile'),
@@ -55,6 +56,7 @@ MUTATIONS = [
     ('S6-migration-fields', '${mismatchFields(board, verified)}', 'unknown', 'migration refuses mismatched readback'),
 ]
 PY_MUTATIONS = [
+    ('profile-effective-tools', 'scripts/trial-tool-policy.py', 'if extra:', 'if False:', 'test_mixed_only_capability_fails_closed_and_names_tool or test_union_is_checked_not_just_single_picks'),
     ('run-profile-exists', 'runs.py', 'if not profile_exists(profile):', 'if False:', 'test_run_folder_requires_existing_profile_and_valid_board'),
     ('run-board-id', 'runs.py', 'if not isinstance(board_id, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", board_id):', 'if False:', 'test_run_folder_requires_existing_profile_and_valid_board'),
     ('run-path-boundary', 'runs.py', 'if not cwd.resolve().is_relative_to(home.resolve()):', 'if False:', 'test_run_folder_requires_existing_profile_and_valid_board'),
@@ -186,6 +188,7 @@ def main():
         for path in (ROOT / 'tests').iterdir():
             if path.suffix in {'.py', '.mjs', '.cjs'}: shutil.copy2(path, copy / 'tests' / path.name)
         shutil.copytree(ROOT / 'desktop', copy / 'desktop')
+        shutil.copytree(ROOT / 'scripts', copy / 'scripts', ignore=shutil.ignore_patterns('__pycache__'))
         shutil.copytree(ROOT / 'dashboard', copy / 'dashboard', ignore=shutil.ignore_patterns('__pycache__'))
         for name, filename, old, new, pattern in PY_MUTATIONS:
             path = copy / filename

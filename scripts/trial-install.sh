@@ -10,13 +10,14 @@
 # except that a running host gateway starts serving the new profile.
 #
 # HERMES_HOME selects the Hermes root (default ~/.hermes); set it to a scratch directory
-# to rehearse. --dry-run prints every command without running it.
+# to rehearse. --dry-run probes host policy, then prints commands without writes.
+# HERMES_PYTHON must select the host's Python (default: python on PATH).
 set -euo pipefail
 
 PROFILE=whiteboard-trial
 REPO=Swagatar-LLC/hermes-whiteboard
-PLUGIN_SHA=2df984611c7dba722484e788744a12694c7e794d
-PLUGIN_JS_SHA256=c36c50d75dcf2982ec004e7e70a7cd01f52f65d0aa363e32dbe6241be3a6f1bc
+PLUGIN_SHA=a23149b9e85a53bf3566caac6696ee1c314c3837
+PLUGIN_JS_SHA256=d05a1a97f6ca682d6c7af27b0ea7b0bea515a40ab52fd3101bc7fd493342efbc
 
 DRY=0
 case "${1:-}" in
@@ -48,6 +49,13 @@ echo "Hermes root: $ROOT"
 echo "Profile:     $PROFILE"
 echo "Plugin:      $REPO@$PLUGIN_SHA"
 
+# Resolve aliases/aggregates, then prove every pick stays web-only before any write.
+POLICY_SCRIPT="$(cd "$(dirname "$0")" && pwd)/trial-tool-policy.py"
+PYTHON="${HERMES_PYTHON:-python}"
+POLICY_HOME=$(mktemp -d "${TMPDIR:?TMPDIR must select managed scratch}/whiteboard-policy.XXXXXX")
+trap 'rm -rf "$POLICY_HOME"' EXIT
+DISABLED=$(HOME="$POLICY_HOME" HERMES_HOME="$POLICY_HOME/.hermes" "$PYTHON" "$POLICY_SCRIPT")
+
 # Fresh profile: no --clone, so no MCP servers, skills, SOUL or channels are copied.
 # Model logins stay shared read-only with the default profile.
 run hermes profile create "$PROFILE" --no-alias --no-skills \
@@ -58,10 +66,9 @@ if [ "$DRY" = 0 ] && [ ! -d "$PDIR" ]; then
 fi
 
 H=(hermes -p "$PROFILE")
-# ADR 0001 tier 1: exactly the web toolset. Off: Desktop's project/catalog fold-ins and
-# this plugin's own whiteboard_* tools, which the plugin would otherwise add to its agents.
+# ADR 0001 tier 1: exactly web, with disjoint toolsets subtracted even from aggregates.
 run "${H[@]}" config set platform_toolsets.cli '[web]'
-run "${H[@]}" config set agent.disabled_toolsets '[project, catalog, whiteboard]'
+run "${H[@]}" config set agent.disabled_toolsets "$DISABLED"
 # No deferred-tool bridge (tool_search/tool_describe/tool_call).
 run "${H[@]}" config set tools.tool_search.enabled off
 run "${H[@]}" config set mcp_servers '{}'
@@ -70,7 +77,20 @@ run "${H[@]}" config set display.tool_progress all --force
 # Board runs use this same restricted profile.
 run "${H[@]}" config set plugins.entries.whiteboard.settings.agentProfile "$PROFILE"
 
-run "${H[@]}" plugins install "$REPO" --ref "$PLUGIN_SHA" --enable
+if [ "$DRY" = 0 ]; then
+  HERMES_HOME="$PDIR" "$PYTHON" "$POLICY_SCRIPT" "$PDIR/config.yaml" >/dev/null
+fi
+
+run "${H[@]}" plugins install "$REPO" --ref "$PLUGIN_SHA" --no-enable
+
+# Register the installed plugin only in the probe process before enabling Desktop use.
+if [ "$DRY" = 0 ]; then
+  DISABLED=$(HERMES_HOME="$PDIR" WHITEBOARD_TRIAL_DISCOVER=1 "$PYTHON" "$POLICY_SCRIPT")
+fi
+run "${H[@]}" config set agent.disabled_toolsets "$DISABLED"
+if [ "$DRY" = 0 ]; then
+  HERMES_HOME="$PDIR" WHITEBOARD_TRIAL_DISCOVER=1 "$PYTHON" "$POLICY_SCRIPT" "$PDIR/config.yaml" >/dev/null
+fi
 
 if [ "$DRY" = 0 ]; then
   js="$PDIR/plugins/whiteboard/desktop/plugin.js"
@@ -81,5 +101,6 @@ if [ "$DRY" = 0 ]; then
   fi
   echo "plugin.js sha256 verified: $got"
 fi
+run "${H[@]}" plugins enable whiteboard
 run "${H[@]}" plugins list --plain --no-bundled
 echo "Installed. In Desktop, switch to profile $PROFILE and open Whiteboard."
