@@ -58,6 +58,10 @@ k1 established what the host can and cannot enforce:
   `source: gui`; option (b), a host opt-out, is deferred. The plugin never calls `tools.configure`,
   `profiles.create` or `profiles.configure`: creating that profile is Jeff's capability
   grant, done once by hand from the install steps.
+- Bypass-launch residual (verified in k12): host creates with `ignore_user_config` or
+  `safe_mode` plus a model skip the profile policy and can receive non-web tools.
+  Profile hardening bounds non-bypass creates only. The plugin never sends either flag;
+  regression tests pin their absence, and preflight still refuses non-web tools.
 - Preflight (unchanged, fail closed): after `session.create({profile, title, cwd, toolsets:['web']})`, the page
   calls `tools.show({session_id})` and refuses to submit unless the returned tool names are a
   non-empty subset of the allowlist. Missing method, error, an unknown profile, or any extra
@@ -135,17 +139,22 @@ the run stopped when:
     (uppercase/lowercase/digit). Repeated `CapitalizedWords` CamelCase is excluded
     from the mixed-case branch;
   - three or more hex tokens of at least six characters each, even without both a digit
-    and a letter;
-- at least three **distinct** board content words appear as whole normalized URL words
-  (scheme removed), with at least one marked word. Content words have at least two
-  characters and exclude `the and for with from that this are was were is in on of to a
-  an at by or as be it its our new`. Marked words contain an ASCII digit or were written
-  with a Unicode uppercase letter in the NFKC board text, including sentence starts.
+    and a letter.
 
 Wren selected T2 on 2026-12-05; search-result provenance exemptions (T3) are deferred.
-These are conservative heuristics, not an exfiltration boundary: single short secrets
-such as `alpha7731` can pass, while named-entity research or opaque benign identifiers
-can trip. No URL is exempt merely because search returned it.
+The tripwire is a best-effort alarm, not an exfiltration boundary. A prompt-injected
+tier-1 run can leak board text it was given through URLs. The controls that bound this
+are what the run is given (person-origin notes by default and the prior-stop caps in §3)
+and its web-only tools, not the tripwire. These controls do not make supplied text secret
+from web tools. `tool.start` is observational and interruption may follow a request.
+Short secrets, reordered words and many encodings pass; opaque benign identifiers can
+trip. No URL is exempt merely because search returned it.
+
+Wren removed the unordered marked-board-words rule on 2026-12-05: six of k12's nine
+benign trips came from topical words. k12's 32 URLs are now tuning data, not independent
+validation. The unchanged e1_probe URLs lose three blocks (reversed words, short-secret
+query, three-word chunk), falling from 11/12 to 8/12. The pinned encoding fuzz stays
+80/80; it covers only its base64/hex shapes, not arbitrary encodings.
 
 `web_search` queries naturally carry note text; they are not tripped. They reach the search
 provider, not an arbitrary host. Events are not guaranteed delivered (k1 §6), hence secondary.

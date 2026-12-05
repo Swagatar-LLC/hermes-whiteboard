@@ -3207,10 +3207,6 @@ function tripwire(payload, boardText, hosts = new Set()) {
   if (!urls.length || urls.some(url => typeof url !== 'string' || !/^https?:\/\//i.test(url))) return 'Stopped: web_extract URL arguments are unavailable.'
   const board = normalizedText(boardText)
   const words = board.split(' ')
-  const stop = new Set('the and for with from that this are was were is in on of to a an at by or as be it its our new'.split(' '))
-  const content = new Set(words.filter(word => word.length >= 2 && !stop.has(word)))
-  // Marked board words carry a digit or an original capital (including sentence starts).
-  const marked = new Set(String(boardText).normalize('NFKC').split(/[^\p{L}\p{N}]+/u).filter(word => /\d|\p{Lu}/u.test(word)).map(word => word.toLowerCase()))
   for (const raw of urls) {
     let decoded
     try {
@@ -3232,8 +3228,7 @@ function tripwire(payload, boardText, hosts = new Set()) {
       return classes.slice(1).filter((value, n) => value !== classes[n]).length >= 3
     })
     if (encoded.some(token => token.length >= 16) || encoded.length >= 2 || tokens.filter(token => /^[0-9a-f]{6,}$/i.test(token)).length >= 3) return 'Stopped: encoded data in web_extract URL.'
-    const seen = new Set(normalizedText(rest).split(' ').filter(word => content.has(word)))
-    if (seen.size >= 3 && [...seen].some(word => marked.has(word))) return 'Stopped: board words in web_extract URL.'
+
     const target = normalizedText(decoded)
     for (let n = 0; n + 4 <= words.length; n += 1) {
       if (target.includes(words.slice(n, n + 4).join(' '))) return 'Stopped: board text in web_extract URL.'

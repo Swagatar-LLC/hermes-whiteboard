@@ -17,6 +17,8 @@ ROOT = Path(__file__).resolve().parent.parent
 JS = ROOT / 'desktop/plugin.js'
 # Each variant removes one coherent enforcing boundary from the real source.
 MUTATIONS = [
+    ('no-ignore-user-config', 'sessionParams({ profile, title,', 'sessionParams({ ignore_user_config: true, profile, title,', 'session creates never send profile-bypass'),
+    ('no-safe-mode', 'sessionParams({ profile, title,', 'sessionParams({ safe_mode: true, profile, title,', 'session creates never send profile-bypass'),
     ('explicit-web-pick', "title, toolsets: ['web'],", 'title,', 'explicit web pick'),
     ('tier-zero', "if (role === 'planning')", 'if (false)', 'tier zero:'),
     ('ask-tier', "role: 'planning',\n      text: askPrompt", "role: 'agent',\n      text: askPrompt", 'tier zero:'),
@@ -54,14 +56,7 @@ MUTATIONS = [
     ('T2-one16', 'encoded.some(token => token.length >= 16)', 'false', 'T2 sub-rule'),
     ('T2-two-tokens', 'encoded.length >= 2', 'false', 'T2 sub-rule'),
     ('T2-three-hex', 'tokens.filter(token => /^[0-9a-f]{6,}$/i.test(token)).length >= 3', 'false', 'T2 sub-rule'),
-    ('T2-board-words', 'seen.size >= 3 && [...seen].some(word => marked.has(word))', 'false', 'T2 e1_probe'),
-    ('T2-mark-required', '&& [...seen].some(word => marked.has(word))', '', 'T2 sub-rule'),
-    ('T2-capital-mark', '/\\d|\\p{Lu}/u.test(word)', '/\\d/u.test(word)', 'T2 sub-rule'),
-    ('T2-digit-mark', '/\\d|\\p{Lu}/u.test(word)', '/\\p{Lu}/u.test(word)', 'T2 sub-rule'),
-    ('T2-stopwords', '!stop.has(word)', 'true', 'T2 sub-rule'),
-    ('T2-distinct', 'seen.size >= 3', "normalizedText(rest).split(' ').filter(word => content.has(word)).length >= 3", 'T2 sub-rule'),
-    ('T2-word-count', 'seen.size >= 3', 'seen.size >= 1', 'T2 sub-rule'),
-    ('T2-min-word', 'word.length >= 2', 'true', 'T2 sub-rule'),
+
     ('tripwire-interrupt', "if (refusal) {\n        interrupt()", 'if (refusal) {', 'tripwire interrupts'),
     ('archive', "async function archiveRun(run) {\n  const scope = storeKey\n  try {\n    await routeRequest(run.route, 'session.archive', { profile: run.profile, session_id: run.sessionId, archived: true })", "async function archiveRun(run) {\n  const scope = storeKey\n  try {\n    void 0", 'visible run records'),
     ('migration-readback', 'if (JSON.stringify(verified) !== JSON.stringify(board))', 'if (false)', 'migration refuses'),

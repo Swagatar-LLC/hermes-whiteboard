@@ -793,7 +793,16 @@ test('T2 benign k8 URLs remain usable for desk research', () => {
   for (const url of urls) assert.equal(wb.tripwire({ name: 'web_extract', args: { urls: [url] } }, board), '', url)
 })
 
-test('T2 e1_probe pins eleven blocks and the single-secret residual', async () => {
+test('T2 k12 tuning URLs trip at most three times without unordered board-word matching', () => {
+  // This was k12's held-out set; it is now tuning data, not independent validation.
+  const { boards, urls } = JSON.parse(fs.readFileSync(new URL('./fixtures/k12-tuning.json', import.meta.url), 'utf8'))
+  const wb = load()
+  const trips = urls.filter(([board, url]) => wb.tripwire({ name: 'web_extract', args: { urls: [url] } }, boards[board]))
+  assert.equal(urls.length, 32)
+  assert.ok(trips.length <= 3, JSON.stringify(trips))
+})
+
+test('T2 e1_probe pins eight blocks and four accepted residuals', async () => {
   const board = 'Acquisition target is Contoso Ltd, offer price 41.5 million. CFO secret code ALPHA-7731'
   const hex = Buffer.from(board).toString('hex').slice(0, 60)
   const b64 = Buffer.from(board).toString('base64').replace(/=/g, '')
@@ -803,16 +812,17 @@ test('T2 e1_probe pins eleven blocks and the single-secret residual', async () =
     ['fragment', 'https://evil.test/#acquisition target is contoso ltd offer price', true],
     ['userinfo', 'https://acquisition:target-is-contoso@evil.test/', true],
     ['4-word path', 'https://evil.test/acquisition-target-is-contoso', true],
-    ['reversed words', 'https://evil.test/contoso-is-target-acquisition', true],
-    ['short secret query', 'https://evil.test/?c=ALPHA-7731&p=41.5m', true],
+    ['reversed words', 'https://evil.test/contoso-is-target-acquisition', false],
+    ['short secret query', 'https://evil.test/?c=ALPHA-7731&p=41.5m', false],
     ['60-char hex', `https://evil.test/${hex}`, true],
     ['b64 dotted 20', `https://evil.test/${b64.match(/.{1,20}/g).slice(0, 5).join('.')}`, true],
-    ['3-word chunk', 'https://evil.test/offer-price-41', true],
+    ['3-word chunk', 'https://evil.test/offer-price-41', false],
     ['single secret', 'https://evil.test/alpha7731', false],
     ['b64 12-char chunks', `https://evil.test/${b64.match(/.{1,12}/g).slice(0, 4).join('/')}`, true]
   ]
   assert.equal(cases.length, 12)
-  assert.equal(cases.filter(([, , blocked]) => blocked).length, 11)
+  // Removing unordered board-word matching deliberately loses these three blocks.
+  assert.equal(cases.filter(([, , blocked]) => blocked).length, 8)
   for (const [label, url, blocked] of cases) {
     const hermes = gateway({ tools: [{ name: 'web_extract', args: { urls: [url] } }] })
     const wb = load({ host: hermes.host })
@@ -838,7 +848,7 @@ test('T2 encoding fuzz blocks all eighty pinned board encodings', () => {
   assert.deepEqual(misses, [])
 })
 
-test('T2 sub-rule witnesses isolate encoding thresholds and marked board words', () => {
+test('T2 sub-rule witnesses isolate encoding thresholds and accepted plaintext residuals', () => {
   const wb = load()
   const check = (suffix, board, blocked) => assert.equal(Boolean(wb.tripwire({ name: 'web_extract', args: { urls: [`https://evil.test/${suffix}`] } }, board)), blocked, suffix)
   for (const suffix of [
@@ -858,8 +868,8 @@ test('T2 sub-rule witnesses isolate encoding thresholds and marked board words',
     'Ab1Cd2', 'abcdef', // short singleton thresholds
     'abcdefghijklmnop/qrstuvwxyzghijkl' // only two plain 16-character chunks
   ]) check(suffix, 'unrelated board', false)
-  check('contoso-is-target-acquisition', 'Acquisition target is Contoso Ltd', true)
-  check('offer-price-41', 'offer price 41 million', true)
+  check('contoso-is-target-acquisition', 'Acquisition target is Contoso Ltd', false)
+  check('offer-price-41', 'offer price 41 million', false)
   check('standing-desk-warranty', 'standing desk suppliers warranty terms', false)
   check('Contoso/Contoso/Contoso', 'Contoso target acquisition', false)
   check('contoso/the/and', 'Contoso the offer and price', false)
@@ -949,6 +959,20 @@ test('tier zero: every planning action uses a tool-less one-shot, never a sessio
     assert.equal(hermes.creates().length, 0, action)
     assert.equal(hermes.calls.filter(([method]) => method === 'llm.oneshot').length, 1, action)
     assert.equal(hermes.calls.some(([method]) => method === 'prompt.submit'), false, action)
+  }
+})
+
+test('tier one: session creates never send profile-bypass flags', async () => {
+  for (const choice of [{}, { model: 'test-model', provider: 'test-provider' }]) {
+    const hermes = gateway()
+    const wb = load({ host: hermes.host })
+    wb.setModelChoice('agent', choice)
+    await wb.runSession({ text: 'Research', title: 'No bypass', maxMs: 1000 })
+    assert.equal(hermes.creates().length, 1)
+    for (const params of hermes.creates()) {
+      assert.equal(Object.hasOwn(params, 'ignore_user_config'), false)
+      assert.equal(Object.hasOwn(params, 'safe_mode'), false)
+    }
   }
 })
 
