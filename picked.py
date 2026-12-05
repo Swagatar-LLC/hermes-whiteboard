@@ -63,6 +63,11 @@ def _protected_ids(home):
 
 def _directory(path: Path, stack: ExitStack, start=None, parts=None, forbidden=()):
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    if start is None and parts is None and len(path.parts) > 1:
+        alias = "/" + path.parts[1]
+        # macOS owns these fixed aliases; all user-controlled components stay no-follow.
+        if alias in {"/var", "/tmp", "/etc"} and os.path.islink(alias) and os.path.realpath(alias) == "/private" + alias:
+            path = Path("/private" + alias).joinpath(*path.parts[2:])
     fd = os.open("/", flags) if start is None else start
     if start is None:
         stack.callback(os.close, fd)
@@ -127,13 +132,15 @@ def write_text(raw, text, home: Path | None = None, roots=None) -> dict:
                 with os.fdopen(fd, "wb") as stream:
                     stream.write(data)
                     stream.flush()
+                    try:
+                        mode = os.stat(path.name, dir_fd=parent, follow_symlinks=False).st_mode
+                    except FileNotFoundError:
+                        mode = None
+                    if mode is not None:
+                        if not stat.S_ISREG(mode):
+                            raise _Refused("The export destination must be a regular file, not a symlink.")
+                        os.fchmod(stream.fileno(), stat.S_IMODE(mode) & 0o777)
                     os.fsync(stream.fileno())
-                try:
-                    mode = os.stat(path.name, dir_fd=parent, follow_symlinks=False).st_mode
-                except FileNotFoundError:
-                    mode = None
-                if mode is not None and not stat.S_ISREG(mode):
-                    raise _Refused("The export destination must be a regular file, not a symlink.")
                 os.replace(temporary, path.name, src_dir_fd=parent, dst_dir_fd=parent)
             finally:
                 try:

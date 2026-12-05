@@ -94,3 +94,24 @@ def test_export_broad_roots_and_home_dotdirs_refused(home, tmp_path):
     hidden = Path.home() / '.claude' / 'commands'
     hidden.mkdir(parents=True)
     assert not picked.write_text(str(hidden / 'notes.md'), 'bad', home, roots=[hidden])['ok']
+
+
+def test_atomic_export_preserves_existing_permissions(home, tmp_path):
+    root = tmp_path / 'exports'
+    root.mkdir()
+    target = root / 'notes.md'
+    target.write_text('old')
+    target.chmod(0o640)
+    assert picked.write_text(str(target), 'new', home, roots=[root])['ok']
+    assert target.stat().st_mode & 0o777 == 0o640
+
+
+def test_system_directory_alias_walk_does_not_follow_arbitrary_symlinks():
+    from contextlib import ExitStack
+    # macOS's OS-owned aliases are read-only probes, not writable test roots.
+    for alias in ('/var', '/tmp', '/etc'):
+        if os.path.islink(alias) and os.path.realpath(alias) == '/private' + alias:
+            with ExitStack() as stack:
+                fd = picked._directory(Path(alias), stack)
+                info = os.stat(alias)
+                assert (os.fstat(fd).st_dev, os.fstat(fd).st_ino) == (info.st_dev, info.st_ino)
