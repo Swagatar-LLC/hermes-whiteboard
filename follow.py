@@ -127,12 +127,12 @@ def _change_line(change: dict) -> str:
 
 def _context(chat: str, boards: list, state: dict) -> str:
     """What a linked chat is told on this turn. Marks it as told in ``state``."""
-    if not Boards().sharing()["on"]:
+    if not Boards(shared=True).sharing()["on"]:
         return ""
     told = state["told"].setdefault(chat, {})
     parts = []
     for board_id in boards[:MAX_BOARDS]:
-        board = Boards().get(board_id)
+        board = Boards(shared=True).get(board_id)
         if not board or board.get("chat") != chat:
             continue
         name = _clean(board.get("name"), 80) or "Untitled board"

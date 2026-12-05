@@ -44,8 +44,8 @@ def _err(message: str, **extra) -> str:
 
 
 def _not_shared() -> str | None:
-    sharing = Boards().sharing()
-    if sharing["known"] and not sharing["on"]:
+    sharing = Boards(shared=True).sharing()
+    if not sharing["on"]:
         return _err("Chat access is off in Whiteboard. It starts off, and the person turns it on in "
                     "Whiteboard under Settings > Chats can read my boards. Ask them to turn it on if they "
                     "want you to work with their boards.")
@@ -53,7 +53,7 @@ def _not_shared() -> str | None:
 
 
 def _no_board(ref: str) -> str:
-    names = [b.get("name") for b in Boards().all()][:20]
+    names = [b.get("name") for b in Boards(shared=True).all()][:20]
     if not names:
         return _err("No boards are visible yet. The person needs to open Whiteboard in Hermes Desktop and "
                     "turn on Settings > Chats can read my boards; Whiteboard shares its boards with chats "
@@ -111,7 +111,7 @@ def whiteboard_list(args: dict, **context) -> str:
     blocked = _not_shared()
     if blocked:
         return blocked
-    boards = Boards().all()
+    boards = Boards(shared=True).all()
     if not boards:
         return _no_board("")
     return json.dumps({
@@ -149,7 +149,7 @@ def whiteboard_read(args: dict, **context) -> str:
     if blocked:
         return blocked
     ref = str(args.get("board") or "")
-    board = Boards().find(ref)
+    board = Boards(shared=True).find(ref)
     if not board:
         return _no_board(ref)
     return json.dumps({
@@ -219,7 +219,7 @@ def whiteboard_propose(args: dict, **context) -> str:
     if blocked:
         return blocked
     ref = str(args.get("board") or "")
-    board = Boards().find(ref)
+    board = Boards(shared=True).find(ref)
     if not board:
         return _no_board(ref)
     summary = _clean(args.get("summary"), 200)

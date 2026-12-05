@@ -99,9 +99,9 @@ def test_list_and_read_by_name():
     assert call(tools.whiteboard_read, board="nope")["ok"] is False
 
 
-def test_chat_access_off_blocks_every_tool_and_removes_copies():
+def test_chat_access_off_blocks_every_tool_and_preserves_boards():
     store.Boards().set_sharing(False)
-    assert store.Boards().all() == []
+    assert store.Boards().get("b1abc") == BOARD
     assert "Chat access is off" in call(tools.whiteboard_list)["error"]
     assert call(tools.whiteboard_read, board="b1abc")["ok"] is False
     assert call(tools.whiteboard_propose, board="b1abc", summary="x", notes=[{"text": "a", "reason": "b"}])["ok"] is False
@@ -159,14 +159,14 @@ def test_markdown_export_writes_only_md_outside_hermes_home(tmp_path, home):
     outside = tmp_path.parent / f"{tmp_path.name}-out"
     outside.mkdir()
     target = outside / "retro.md"
-    assert picked.write_text(str(target), "# Q4 retro\n", store.hermes_home()) == {"ok": True, "path": str(target), "bytes": 11}
+    assert picked.write_text(str(target), "# Q4 retro\n", store.hermes_home(), roots=[str(outside)]) == {"ok": True, "path": str(target), "bytes": 11}
     assert target.read_text() == "# Q4 retro\n"
-    assert "only writes" in picked.write_text(str(outside / "run.sh"), "x", store.hermes_home())["error"]
-    assert picked.write_text(str(outside / "board.csv"), "a,b\n", store.hermes_home())["ok"] is True
-    assert "Hermes home" in picked.write_text(str(home / "notes.md"), "x", store.hermes_home())["error"]
-    assert picked.write_text("retro.md", "x", store.hermes_home())["ok"] is False
-    assert picked.write_text(str(outside / "missing" / "a.md"), "x", store.hermes_home())["ok"] is False
-    assert picked.write_text(str(target), None, store.hermes_home())["ok"] is False
+    assert "Only non-instruction" in picked.write_text(str(outside / "run.sh"), "x", store.hermes_home(), roots=[str(outside)])["error"]
+    assert picked.write_text(str(outside / "board.csv"), "a,b\n", store.hermes_home(), roots=[str(outside)])["ok"] is True
+    assert "Hermes home" in picked.write_text(str(home / "notes.md"), "x", store.hermes_home(), roots=[str(outside)])["error"]
+    assert picked.write_text("retro.md", "x", store.hermes_home(), roots=[str(outside)])["ok"] is False
+    assert picked.write_text(str(outside / "missing" / "a.md"), "x", store.hermes_home(), roots=[str(outside)])["ok"] is False
+    assert picked.write_text(str(target), None, store.hermes_home(), roots=[str(outside)])["ok"] is False
 
 
 def test_tools_register_with_the_toolset():

@@ -44,7 +44,7 @@ const AGENT_MAX_STEPS = 24
 const COMPOSE_TIMEOUT_MS = 150000
 const POLL_MS = 2000
 const CHAT_POLL_MS = 4000
-const SHARE_DELAY_MS = 1200
+
 const MAX_SOURCES = 6
 
 /** Theme tokens. Every color goes through the app's variables or a fixed hue,
@@ -1545,6 +1545,170 @@ function Sticker({ name, size = 56, tilt = 0 }) {
 let storage = null
 let pluginOs = null
 let pluginRest = null
+let legacyStorage = null
+let storeKey = null
+let storeValues = new Map()
+let storeWrites = Promise.resolve()
+let storeGeneration = 0
+const pendingBoards = new Map()
+const $storageState = atom({ ready: false, error: '', migration: 0 })
+const $settings = atom({ boardStore: '', exportRoots: [], agentProfile: 'whiteboard-agent' })
+
+function storageError(error) {
+  $storageState.set({ ...$storageState.get(), ready: false, error: `Boards are read-only: ${errorText(error)}. Retry storage to resume. Unsaved edits remain in memory.` })
+}
+
+function storeWritable() {
+  return storeKey === null || (storeKey === backendKey() && $storageState.get().ready)
+}
+
+const sameStoreScope = scope => scope === null || (scope === storeKey && scope === backendKey())
+
+function queueStore(path, options) {
+  const key = storeKey
+  const generation = storeGeneration
+  const request = pluginRest
+  storeWrites = storeWrites.then(async () => {
+    if (key !== backendKey() || generation !== storeGeneration) throw new Error('Profile changed before save; return to the original profile to recover unsaved edits')
+    if (options.method === 'PUT' && pendingBoards.get(key)?.get(options.body?.id) !== options.body) return
+    const answer = await request(path, options)
+    if (answer?.stored === false) throw new Error('Board save was refused')
+    if (pendingBoards.get(key)?.get(options.body?.id) === options.body) pendingBoards.get(key).delete(options.body.id)
+  }).catch(error => {
+    if (key === backendKey() && generation === storeGeneration) storageError(error)
+  })
+  return storeWrites
+}
+
+function canonicalStorage() {
+  return {
+    get: (key, fallback) => storeValues.has(key) ? storeValues.get(key) : key.startsWith('board:') ? fallback : legacyStorage?.get(`ui:${storeKey}:${key}`, fallback),
+    set: (key, value) => {
+      if (!storeWritable()) throw new Error('Board storage is read-only')
+      storeValues.set(key, value)
+      if (key.startsWith('board:')) {
+        if (!pendingBoards.has(storeKey)) pendingBoards.set(storeKey, new Map())
+        pendingBoards.get(storeKey).set(value.id, value)
+        queueStore(`/boards/${encodeURIComponent(value.id)}`, { method: 'PUT', body: value })
+      } else legacyStorage?.set(`ui:${storeKey}:${key}`, value)
+    },
+    remove: key => storeValues.delete(key)
+  }
+}
+
+async function loadStore() {
+  const key = backendKey()
+  const generation = ++storeGeneration
+  clearTimeout(writeTimer)
+
+  stopCompose()
+  stopPlan()
+  for (const token of runTokens.values()) token.cancelled = true
+  runTokens.clear()
+  queue.length = 0
+  $runs.set({})
+  $cursors.set([])
+  $asks.set([])
+  $handoff.set(null)
+  $chatActivity.set({})
+  runtimeChats.clear()
+  chatLookups.clear()
+  heardTo.clear()
+  $selection.set([])
+  $editing.set(null)
+  $settings.set({ boardStore: '', exportRoots: [], agentProfile: 'whiteboard-agent' })
+  $chatSharing.set(false)
+  storeKey = key
+  storeValues = new Map()
+  $storageState.set({ ready: false, error: 'Loading profile boards…', migration: 0 })
+  $board.set({ ...emptyBoard(), storageScope: key })
+  $index.set({ activeId: null, boards: [] })
+  storage = canonicalStorage()
+  try {
+    const settings = await pluginRest('/settings')
+    if (generation !== storeGeneration || key !== backendKey()) return
+    const answer = await pluginRest('/boards')
+    if (generation !== storeGeneration || key !== backendKey()) return
+    const sharing = await pluginRest('/sharing')
+    if (generation !== storeGeneration || key !== backendKey()) return
+    storeValues = new Map((answer?.boards || []).filter(board => Array.isArray(board.items)).map(board => [boardKey(board.id), { ...board, storageScope: key }]))
+    $settings.set(settings)
+    $chatSharing.set(sharing.on === true)
+    for (const board of pendingBoards.get(key)?.values() || []) storeValues.set(boardKey(board.id), board)
+    const boards = [...storeValues.values()]
+    const activeId = legacyStorage?.get(`ui:${key}:${INDEX_KEY}`, null)?.activeId
+    const active = boards.find(board => board.id === activeId) || boards[0] || { ...emptyBoard(), storageScope: key }
+    $board.set(restoreBoard(active, active.id))
+    $index.set({ activeId: active.id, boards: boards.length ? boards.map(boardMeta) : [boardMeta(active)] })
+    $models.set(cleanModels(legacyStorage?.get(`ui:${key}:${MODELS_KEY}`, legacyStorage?.get(MODELS_KEY, null))))
+    undoStack = []
+    redoStack = []
+    const legacy = legacyStorage?.get(INDEX_KEY, null)
+    const preferenceOnly = !legacy?.boards?.length && legacyStorage?.get(`settings:${key}`, null)?.agentProfile && !legacyStorage?.get(`migrated.${key}.settings`, null)
+    const migration = (boards.length === 0 || legacyStorage?.get(`migration:${key}`, false)) && Array.isArray(legacy?.boards) ? legacy.boards.length : 0
+    $storageState.set({ ready: true, error: '', migration, settingsMigration: Boolean(preferenceOnly) })
+    for (const board of pendingBoards.get(key)?.values() || []) queueStore(`/boards/${encodeURIComponent(board.id)}`, { method: 'PUT', body: board })
+  } catch (error) {
+    if (generation === storeGeneration && key === backendKey()) storageError(error)
+  }
+}
+
+async function migrateLegacy() {
+  if (!storeWritable() || !($storageState.get().migration || $storageState.get().settingsMigration)) return false
+  const key = backendKey()
+  const legacy = legacyStorage.get(INDEX_KEY, null) || { boards: [] }
+  const candidates = (Array.isArray(legacy.boards) ? legacy.boards : []).map(meta => legacyStorage.get(boardKey(meta.id), null))
+  try {
+    if (candidates.some(board => !board || !Array.isArray(board.items))) throw new Error('A legacy board is missing or malformed; originals kept')
+    legacyStorage.set(`migration:${key}`, true)
+    $storageState.set({ ...$storageState.get(), ready: false, error: 'Verifying legacy migration; originals are kept…' })
+    for (const board of candidates) {
+      if (key !== backendKey()) throw new Error('Profile changed during migration; originals kept')
+      const existing = (await pluginRest('/boards'))?.boards?.find(value => value.id === board.id)
+      if (key !== backendKey()) throw new Error('Profile changed during migration; originals kept')
+      if (Array.isArray(existing?.items) && JSON.stringify(existing) !== JSON.stringify(board)) throw new Error(`Board ${board.id} already exists; originals kept`)
+      if (!Array.isArray(existing?.items)) await pluginRest(`/boards/${encodeURIComponent(board.id)}`, { method: 'PUT', body: board })
+      if (key !== backendKey()) throw new Error('Profile changed during migration; originals kept')
+      const verified = await pluginRest(`/boards/${encodeURIComponent(board.id)}`)
+      // Compare every original field: unknown fields must not disappear unnoticed.
+      if (JSON.stringify(verified) !== JSON.stringify(board)) throw new Error('Migration read-back differs; originals kept')
+    }
+    if (key !== backendKey()) throw new Error('Profile changed during migration; originals kept')
+    const oldSettings = legacyStorage.get(`settings:${key}`, null)
+    if (oldSettings?.agentProfile) {
+      await pluginRest('/settings', { method: 'PUT', body: { ...$settings.get(), agentProfile: oldSettings.agentProfile } })
+      if (key !== backendKey()) throw new Error('Profile changed during migration; originals kept')
+      const verified = await pluginRest('/settings')
+      if (verified.agentProfile !== oldSettings.agentProfile) throw new Error('Settings migration read-back differs; originals kept')
+      legacyStorage.set(`migrated.${key}.settings`, oldSettings)
+    }
+    for (const board of candidates) legacyStorage.set(`migrated.${key}.${boardKey(board.id)}`, board)
+    legacyStorage.set(`migrated.${key}.${INDEX_KEY}`, legacy)
+    legacyStorage.set(`migration:${key}`, false)
+    // Original keys are deliberately retained too, until an explicit cleanup.
+    await loadStore()
+    return true
+  } catch (error) {
+    $toast.set({ kind: 'error', text: errorText(error) })
+    if (key === backendKey()) $storageState.set({ ...$storageState.get(), ready: true, error: '' })
+    return false
+  }
+}
+
+async function saveStorageSettings(patch) {
+  if (!storeWritable()) return false
+  const key = backendKey()
+  try {
+    const settings = await pluginRest('/settings', { method: 'PUT', body: { ...$settings.get(), ...patch } })
+    if (key !== backendKey()) return false
+    $settings.set(settings)
+    await loadStore()
+    return true
+  } catch (error) {
+    $toast.set({ kind: 'error', text: errorText(error) })
+    return false
+  }
+}
 
 const $index = atom({ activeId: null, boards: [] })
 const $board = atom(emptyBoard())
@@ -1573,6 +1737,7 @@ function emptyBoard(name = tr('board.untitled')) {
 
   return {
     createdAt: now,
+    ...(storeKey !== null ? { storageScope: storeKey } : {}),
     id: uid('b'),
     items: [],
     layout: null,
@@ -1598,11 +1763,11 @@ function restoreBoard(value, fallbackId) {
   }
 
   const items = value.items
-    .filter(item => item && typeof item === 'object' && typeof item.id === 'string' && Number.isFinite(item.x) && Number.isFinite(item.y))
+    .filter(item => item && typeof item === 'object' && typeof item.id === 'string')
     .slice(0, MAX_ITEMS)
     .map(item => {
       // A run that was going when Hermes closed cannot finish now.
-      item = { ...item, origin: itemOrigin(item) }
+      item = { ...item, x: Number.isFinite(item.x) ? item.x : 0, y: Number.isFinite(item.y) ? item.y : 0, origin: itemOrigin(item) }
       if (item.run && item.run.state === 'running') {
         return { ...item, run: { ...item.run, activity: '', error: tr('error.closed'), state: 'stopped' } }
       }
@@ -1653,6 +1818,7 @@ function writeNow() {
 }
 
 function persistSoon() {
+  if (storeKey !== null) { writeNow(); return }
   clearTimeout(writeTimer)
   writeTimer = setTimeout(writeNow, 300)
 }
@@ -1735,6 +1901,7 @@ function logChanges(log, previous, next) {
  *  for what the linked chat itself put on the board, and `changes` replaces
  *  the log once the chat has heard part of it. */
 function setBoard(next, { undo = true, log = true, changes } = {}) {
+  if (!storeWritable() || (next.storageScope && next.storageScope !== backendKey())) return $board.get()
   const current = $board.get()
 
   if (undo) {
@@ -1761,7 +1928,7 @@ function setBoard(next, { undo = true, log = true, changes } = {}) {
   $board.set(board)
   upsertMeta(board)
   persistSoon()
-  shareSoon(board)
+
 
   return board
 }
@@ -1839,6 +2006,7 @@ function switchBoard(id) {
 }
 
 function createBoard(name) {
+  if (!storeWritable()) return null
   writeNow()
   const board = emptyBoard(name || tr('board.untitled'))
 
@@ -1853,6 +2021,8 @@ function createBoard(name) {
 }
 
 async function removeBoard(id, archive = true) {
+  if (!storeWritable()) return false
+  const scope = backendKey()
   const board = $board.get().id === id ? $board.get() : restoreBoard(storage?.get(boardKey(id), null), id)
   if (archive) {
     for (const run of board?.sessions || []) {
@@ -1867,16 +2037,26 @@ async function removeBoard(id, archive = true) {
   }
   const remaining = $index.get().boards.filter(meta => meta.id !== id)
 
+  if (scope !== backendKey()) return false
+  await storeWrites
+  if (scope !== backendKey()) return false
+  try { await pluginRest?.(`/boards/${encodeURIComponent(id)}`, { method: 'DELETE' }) }
+  catch (error) { storageError(error); return false }
+  if (scope !== backendKey()) return false
   storage?.remove(boardKey(id))
-  void pluginRest?.(`/boards/${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(() => undefined)
+  pendingBoards.get(storeKey)?.delete(id)
   $index.set({ ...$index.get(), boards: remaining })
 
   if ($board.get().id === id) {
     const next = remaining.at(-1)
-
-    if (!next || !switchBoard(next.id)) {
-      createBoard()
-    }
+    const saved = next ? restoreBoard(storage?.get(boardKey(next.id), null), next.id) : null
+    const active = saved || emptyBoard()
+    $board.set(active)
+    upsertMeta(active)
+    $selection.set([])
+    undoStack = []
+    redoStack = []
+    if (!saved) writeNow()
   }
 
   storage?.set(INDEX_KEY, $index.get())
@@ -2886,7 +3066,7 @@ function modelRefusal(error, role, choice) {
 }
 
 const WEB_TOOLS = new Set(['web_search', 'web_extract'])
-const whiteboardSettings = () => storage?.get(`settings:${backendKey()}`, {}) || {}
+const whiteboardSettings = () => storeKey === null ? storage?.get(`settings:${backendKey()}`, {}) || {} : $settings.get()
 const agentProfile = () => clean(whiteboardSettings().agentProfile ?? 'whiteboard-agent', 64)
 
 function allowedTools(names) {
@@ -2905,9 +3085,11 @@ async function agentRoute(profile) {
 const routeRequest = (route, method, params) => host.requestProfile(route, method, params, undefined, { spawnPriority: 'foreground' })
 
 async function createAgentSession(title, choice, board) {
+  const scope = storeKey
   const profile = agentProfile()
   if (!profile || profile.toLowerCase() === 'default') throw new Error('Whiteboard needs a dedicated web-only agent profile.')
   const route = await agentRoute(profile)
+  if (!sameStoreScope(scope)) throw new Error('Profile changed; run was not started')
   const request = (method, params) => routeRequest(route, method, params)
   let cwd
   let groupingWarning = ''
@@ -2952,18 +3134,19 @@ async function createAgentSession(title, choice, board) {
   if (ready.has(sid)) resolveReady(ready.get(sid))
   const run = { boardId: board.id, sessionId: created.stored_session_id || created.session_id, runtimeId: created.session_id, profile, route, title, at: Date.now(), ...(groupingWarning ? { groupingWarning } : {}) }
   try {
-    if (!updateSession(run.sessionId, run, board.id)) throw new Error('Board no longer exists; run was not started.')
+    if (!updateSession(run.sessionId, run, board.id, scope)) throw new Error('Board no longer exists; run was not started.')
     const shown = await request('tools.show', { session_id: created.session_id })
     const names = Array.isArray(shown?.sections) ? shown.sections.flatMap(section => Array.isArray(section.tools) ? section.tools.map(tool => tool?.name) : [null]) : []
     if (!allowedTools(names) || shown.total !== names.length) throw new Error('Host did not verify a web-only tool list. Whiteboard will not run.')
     const assembled = await withTimeout(readiness, 15000)
     if (!allowedTools(assembled)) throw new Error('Assembled agent has tools outside the web-only grant. Whiteboard will not run.')
+    if (!sameStoreScope(scope)) throw new Error('Profile changed; run was not started')
   } catch (error) {
     try {
       await request('session.archive', { session_id: created.session_id, archived: true, profile })
-      updateSession(run.sessionId, { archived: true }, board.id)
+      updateSession(run.sessionId, { archived: true }, board.id, scope)
     } catch (archiveError) {
-      updateSession(run.sessionId, { error: `Archive failed: ${errorText(archiveError)}` }, board.id)
+      updateSession(run.sessionId, { error: `Archive failed: ${errorText(archiveError)}` }, board.id, scope)
     }
     throw error
   } finally {
@@ -2972,7 +3155,8 @@ async function createAgentSession(title, choice, board) {
   return { ...created, request, profile }
 }
 
-function updateSession(sessionId, patch, boardId = $board.get().id) {
+function updateSession(sessionId, patch, boardId = $board.get().id, scope = storeKey) {
+  if (!sameStoreScope(scope) || !storeWritable()) return false
   const active = $board.get().id === boardId
   const board = active ? $board.get() : restoreBoard(storage?.get(boardKey(boardId), null), boardId)
   if (!board) return false
@@ -2986,11 +3170,12 @@ function updateSession(sessionId, patch, boardId = $board.get().id) {
 }
 
 async function archiveRun(run) {
+  const scope = storeKey
   try {
     await routeRequest(run.route, 'session.archive', { profile: run.profile, session_id: run.sessionId, archived: true })
-    updateSession(run.sessionId, { archived: true, error: '' }, run.boardId)
+    updateSession(run.sessionId, { archived: true, error: '' }, run.boardId, scope)
   } catch (error) {
-    updateSession(run.sessionId, { error: errorText(error) }, run.boardId)
+    updateSession(run.sessionId, { error: errorText(error) }, run.boardId, scope)
   }
 }
 
@@ -3027,6 +3212,7 @@ function tripwire(payload, boardText) {
 /** One agent turn in a fresh visible session. Resolves with the reply text and
  *  what the agent did on the way. */
 async function runSession({ maxMs, maxSteps, onActivity, role = 'agent', text, title, token }) {
+  if (!storeWritable() || token?.cancelled) throw new Error('stopped')
   if (role === 'planning') {
     return runPlanning({ text, token })
   }
@@ -3198,8 +3384,11 @@ async function runSession({ maxMs, maxSteps, onActivity, role = 'agent', text, t
 
 /** Stateless host call: no session, tools, or agent fallback. */
 async function runPlanning({ text, token }) {
+  const scope = storeKey
+  if (!storeWritable()) throw new Error('Board storage is read-only')
   if (token?.cancelled) throw new Error('stopped')
   const result = await profileRequest('llm.oneshot', { task: 'whiteboard_planning', input: text, max_tokens: 4096 })
+  if (!sameStoreScope(scope)) throw new Error('stopped')
   if (token?.cancelled) throw new Error('stopped')
   if (typeof result?.text !== 'string' || !result.text.trim()) throw new Error(tr('error.noAnswerText'))
   return { reply: result.text, flags: [], model: '', steps: 0, visited: [] }
@@ -3678,6 +3867,7 @@ function cursorVerb(activity) {
 }
 
 async function runAgent(noteId, extra = {}) {
+  const scope = storeKey
   const board = extra.board || $board.get()
   const note = byId(board).get(noteId)
 
@@ -3706,6 +3896,7 @@ async function runAgent(noteId, extra = {}) {
   setCursor(cursorId, { hue, label: tr('cursor.starting'), ...park() })
 
   try {
+    if (!sameStoreScope(scope) || token.cancelled) throw new Error('stopped')
     const run = await runSession({
       maxMs: AGENT_TIMEOUT_MS,
       maxSteps: AGENT_MAX_STEPS,
@@ -3718,6 +3909,7 @@ async function runAgent(noteId, extra = {}) {
       title: clean(note.text, 60),
       token
     })
+    if (!sameStoreScope(scope) || token.cancelled) throw new Error('stopped')
     const parsed = parseRunReply(run.reply)
 
     if (!parsed) {
@@ -3731,11 +3923,13 @@ async function runAgent(noteId, extra = {}) {
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
 
-    setRun(noteId, { activity: '', error: message === 'stopped' ? '' : message, state: message === 'stopped' ? 'stopped' : 'failed' })
-    dropCursor(cursorId, 300)
+    if (sameStoreScope(scope)) {
+      setRun(noteId, { activity: '', error: message === 'stopped' ? '' : message, state: message === 'stopped' ? 'stopped' : 'failed' })
+      dropCursor(cursorId, 300)
+    }
   } finally {
-    runTokens.delete(noteId)
-    nextQueued()
+    if (runTokens.get(noteId) === token) runTokens.delete(noteId)
+    if (sameStoreScope(scope)) nextQueued()
   }
 
   return null
@@ -4291,61 +4485,18 @@ function toDelimited(rows, delimiter) {
 }
 
 // ---------------------------------------------------------------------------
-// Chats. While chat access is on, the page shares a copy of each board with
-// the plugin's backend, and collects what chats sent back: a new board, or
+// Chats. Sharing grants reads of canonical boards. The page collects chat replies:
+// a new board, or
 // proposed changes that wait on the board like any other proposal.
 // ---------------------------------------------------------------------------
 
-const shareTimers = new Map()
-
-function shareSoon(board) {
-  if (!pluginRest || !$chatSharing.get() || !board?.id) {
-    return
-  }
-
-  clearTimeout(shareTimers.get(board.id))
-  shareTimers.set(
-    board.id,
-    setTimeout(() => {
-      shareTimers.delete(board.id)
-
-      if (pluginRest && $chatSharing.get()) {
-        const latest = $board.get().id === board.id ? $board.get() : board
-
-        void pluginRest(`/boards/${encodeURIComponent(board.id)}`, { body: sharedBoardCopy(latest), method: 'PUT' }).catch(() => undefined)
-      }
-    }, SHARE_DELAY_MS)
-  )
-}
-
 async function shareAll() {
-  if (!pluginRest || !storage) {
-    return
-  }
-
-  const on = $chatSharing.get()
-
-  await pluginRest('/sharing', { body: { on }, method: 'POST' })
-
-  if (!on) {
-    return
-  }
-
-  const keep = []
-
-  for (const meta of $index.get().boards) {
-    const board = meta.id === $board.get().id ? $board.get() : restoreBoard(storage.get(boardKey(meta.id), null), meta.id)
-
-    if (board) {
-      keep.push(board.id)
-      await pluginRest(`/boards/${encodeURIComponent(board.id)}`, { body: sharedBoardCopy(board), method: 'PUT' })
-    }
-  }
-
-  await pluginRest('/boards/prune', { body: { keep }, method: 'POST' })
+  if (!pluginRest || !storeWritable()) return
+  await pluginRest('/sharing', { body: { on: $chatSharing.get() }, method: 'POST' })
 }
 
 function setChatSharing(on) {
+  if (!storeWritable()) return
   $chatSharing.set(Boolean(on))
   storage?.set(SHARING_KEY, Boolean(on))
   void shareAll().catch(() => undefined)
@@ -4537,6 +4688,7 @@ const patchAsk = (id, patch) => $asks.set($asks.get().map(entry => (entry.id ===
 
 /** Find which chat a live session id belongs to, and tie a waiting request to it. */
 function claimSession(sid) {
+  const scope = storeKey
   const last = chatLookups.get(sid) || 0
 
   if (Date.now() - last < 5000) {
@@ -4546,6 +4698,7 @@ function claimSession(sid) {
   chatLookups.set(sid, Date.now())
   void profileRequest('session.list', { limit: 200 })
     .then(answer => {
+      if (!sameStoreScope(scope)) return
       for (const row of Array.isArray(answer?.sessions) ? answer.sessions : []) {
         if (typeof row?.session_id === 'string' && row.session_id) {
           runtimeChats.set(row.session_id, String(row.id || row.session_id))
@@ -4574,13 +4727,14 @@ function lastUserText(messages) {
 
 /** A turn of the linked chat ended. Take its answer, if it answered the board's request. */
 async function finishAsk(ask, payload) {
+  const scope = storeKey
   $asks.set($asks.get().filter(entry => entry.id !== ask.id))
 
   let reply = String(payload?.text ?? payload?.content ?? '')
   let ours = null
 
   try {
-    const history = await withTimeout(host.request('session.history', { session_id: ask.sid }), 8000)
+    const history = await withTimeout(profileRequest('session.history', { session_id: ask.sid }), 8000)
 
     ours = lastUserText(history?.messages).includes(ask.marker)
     reply = reply.trim() ? reply : finalAssistantText(history?.messages)
@@ -4588,6 +4742,7 @@ async function finishAsk(ask, payload) {
     // The transcript could not be read. What was streamed is still the answer to something asked here.
   }
 
+  if (!sameStoreScope(scope)) return 'gone'
   if (ours === false) {
     // The person sent something else first. Keep waiting for the request itself.
     $asks.set([...$asks.get(), { ...ask, state: 'waiting', streamed: '', viaTool: false }])
@@ -4600,6 +4755,7 @@ async function finishAsk(ask, payload) {
   // off. What it sends is collected every few seconds, so give it that long.
   if (ask.viaTool) {
     await wait(CHAT_POLL_MS + 2500)
+    if (!sameStoreScope(scope)) return 'gone'
 
     const holder = ask.board === $board.get().id ? $board.get() : restoreBoard(storage?.get(boardKey(ask.board), null), ask.board)
 
@@ -5415,7 +5571,7 @@ function suiteListen(listen) {
 
 /** Which Hermes backend this page's own routes reach right now. They follow the
  *  profile selected in Hermes, and every profile keeps its own plugin data: its
- *  own inbox, its own copies of the boards, its own sharing switch. */
+ *  own inbox, canonical boards and sharing switch. */
 function backendKey() {
   const read = cell => {
     try {
@@ -5464,11 +5620,12 @@ async function profileRequest(method, params = {}) {
   return host.requestProfile(profileRoute.route || profile, method, params, undefined, { spawnPriority: 'foreground' })
 }
 
-/** One round with the chat tools: take what chats sent, and make sure this
- *  profile's backend has the sharing switch and the board copies. `seen`
- *  remembers which backend was synced, so a profile switch syncs the new one. */
+/** One round with chat tools. A profile switch loads its own canonical store
+ *  before taking inbox entries or syncing link ids. */
 async function syncChats(seen) {
   const backend = backendKey()
+  if (storeKey !== null && storeKey !== backend) await loadStore()
+  if (!storeWritable()) return
 
   if (backend !== seen.backend) {
     seen.backend = backend
@@ -5504,10 +5661,7 @@ async function syncChats(seen) {
       return
     }
 
-    if (!seen.shared) {
-      await shareAll()
-      seen.shared = backendKey() === backend
-    }
+    seen.shared = backendKey() === backend
   } catch {
     if (backendKey() === backend) {
       $chatBridge.set('missing')
@@ -6811,6 +6965,7 @@ function TopBar({ board }) {
   const t = usePluginI18n('whiteboard')
   const index = useValue($index)
   const sharing = useValue($chatSharing)
+  const settings = useValue($settings)
   const modelOptions = useValue($modelOptions)
   const bridge = useValue($chatBridge)
   const tidy = useValue($tidy)
@@ -7139,7 +7294,11 @@ function TopBar({ board }) {
               jsx('div', { className: 'wb-sep' }),
 
               jsx(ModelPicker, { hint: t('top.agentHint'), label: t('top.agentModel'), role: 'agent' }),
-              jsxs('label', { children: ['Agent profile (web-only; must already exist)', jsx('input', { key: backendKey(), defaultValue: agentProfile(), onBlur: event => storage?.set(`settings:${backendKey()}`, { ...whiteboardSettings(), agentProfile: event.target.value.trim() }), 'aria-label': 'Agent profile' })] }),
+              jsxs('label', { children: ['Agent profile (web-only; must already exist)', jsx('input', { key: backendKey(), defaultValue: agentProfile(), onBlur: event => void saveStorageSettings({ agentProfile: event.target.value.trim() }), 'aria-label': 'Agent profile' })] }),
+              jsx('h3', { children: 'Storage (selected profile)' }),
+              jsxs('label', { children: ['Board store (blank = profile default; existing external directory)', jsx('input', { key: `${backendKey()}:store:${settings.boardStore}`, defaultValue: settings.boardStore, onBlur: event => { if (event.target.value !== settings.boardStore) void saveStorageSettings({ boardStore: event.target.value.trim() }) }, 'aria-label': 'Board store' })] }),
+              jsxs('label', { children: ['Export roots (one existing absolute directory per line; blank disables exports)', jsx('textarea', { key: `${backendKey()}:exports:${settings.exportRoots.join('|')}`, defaultValue: settings.exportRoots.join('\n'), onBlur: event => void saveStorageSettings({ exportRoots: event.target.value.split('\n').map(value => value.trim()).filter(Boolean) }), 'aria-label': 'Export roots' })] }),
+              jsx('p', { children: 'Changing a nonempty board store is refused. Chat sharing never deletes boards. Authenticated plugin callers can change these roots; directory rename permissions must be trusted.' }),
               jsx('small', {
                 className: 'wb-model-note',
                 children: modelOptions.loading
@@ -7842,6 +8001,7 @@ function WhiteboardPage() {
   const board = useValue($board)
   const panel = useValue($panel)
   const compose = useValue($compose)
+  const state = useValue($storageState)
 
   useShortcuts()
 
@@ -7895,11 +8055,13 @@ function WhiteboardPage() {
     style: T.surface,
     children: [
       jsx(TopBar, { board }),
+      state.error ? jsxs('div', { role: 'alert', children: [state.error, jsx('button', { onClick: () => void loadStore(), children: 'Retry storage' })] }) : null,
+      state.migration || state.settingsMigration ? jsx('button', { disabled: !state.ready, onClick: () => void migrateLegacy(), children: state.settingsMigration ? 'Move legacy agent-profile preference into this profile (original kept)' : `Move ${state.migration} boards into profile ${backendKey().split('|')[1] || 'default'} (originals kept)` }) : null,
       jsxs('div', {
         className: panel ? 'wb-with-panel' : undefined,
         style: { display: 'flex', flex: 1, minHeight: 0, position: 'relative' },
         children: [
-          jsx(Canvas, { board }),
+          jsx('div', { inert: !state.ready, style: { display: 'contents' }, children: jsx(Canvas, { board }) }),
           board.items.length === 0 && !compose.busy ? jsx(Empty, {}) : null,
           jsx(Toolbar, {}),
           jsx(ZoomBar, { board }),
@@ -7925,10 +8087,11 @@ export default {
       tr = ctx.i18n.t
     }
 
-    storage = ctx.storage
+    legacyStorage = ctx.storage
     pluginOs = ctx.os
+    storeKey = backendKey()
+    storage = canonicalStorage()
     ctx.onDispose(installStyles())
-    hydrate(ctx.storage)
 
     // The other suite pages reach this one through window events (see suiteListen).
     if (typeof window !== 'undefined') {
@@ -7943,8 +8106,20 @@ export default {
     }
 
     if (typeof ctx.rest === 'function') {
-      pluginRest = (path, options) => ctx.rest(path, options)
+      pluginRest = async (path, options) => {
+        const scope = backendKey()
+        const generation = storeGeneration
+        const answer = await ctx.rest(path, options)
+        if (scope !== backendKey() || generation !== storeGeneration) throw new Error('Profile changed while the backend was answering')
+        return answer
+      }
+      void loadStore()
+      for (const cell of [host.state?.profile, host.state?.connectionId]) {
+        if (typeof cell?.listen === 'function') ctx.onDispose(cell.listen(() => { void loadStore() }))
+      }
       ctx.onDispose(watchChats())
+    } else {
+      storageError(new Error('Whiteboard backend is unavailable'))
     }
 
     ctx.onDispose(watchLinkedChat())
@@ -7960,11 +8135,7 @@ export default {
 
       writeNow()
 
-      for (const timer of shareTimers.values()) {
-        clearTimeout(timer)
-      }
 
-      shareTimers.clear()
       pluginRest = null
       storage = null
       pluginOs = null

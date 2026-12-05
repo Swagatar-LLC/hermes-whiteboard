@@ -22,6 +22,10 @@ function load(options = {}) {
       if (globalThis.__rest) pluginRest = globalThis.__rest
       if (globalThis.__storage) storage = globalThis.__storage
       globalThis.__wb = {
+        initStorage(legacy) { legacyStorage = legacy; return loadStore() },
+        flushStore() { return storeWrites },
+        get pending() { return pendingBoards },
+        $storageState, $settings, $chatSharing, loadStore, migrateLegacy, saveStorageSettings,
         $board, $editing, $index, $selection, $toast, STICKER_NAMES, applyProposalItem, boardMarkdown, boundsOf, centerOf, decideProposal,
         $tool, liftTitle, routeResultSpot, addArrow, askScope, boardTable, bulletsOf, cloneItems, duplicateSelection, edgePoint, inkFromPoints, openActionCount,
         pathFractions, planStops, removeArrows, resizeItem, suggestedNotes, toDelimited, toggleAction, withChildren,
@@ -1139,7 +1143,7 @@ test('the model pickers list only providers Hermes says are signed in', async ()
  *  and the page's routes go to whichever profile is selected. */
 function profiles(installed) {
   let current = installed[0]
-  const backends = Object.fromEntries(installed.map(name => [name, { boards: new Map(), calls: [], inbox: [], sharing: false }]))
+  const backends = Object.fromEntries(installed.map(name => [name, { boards: new Map(), calls: [], inbox: [], sharing: false, settings: { boardStore: '', exportRoots: [], agentProfile: 'whiteboard-agent' } }]))
   const rest = async (path, options = {}) => {
     const backend = backends[current]
 
@@ -1153,14 +1157,23 @@ function profiles(installed) {
       return { entries: [...backend.inbox] }
     }
 
+    if (path === '/settings') {
+      if (options.method === 'PUT') backend.settings = plain(options.body)
+      return plain(backend.settings)
+    }
+    if (path === '/boards') return { boards: [...backend.boards.values()].map(plain) }
     if (path === '/sharing') {
-      backend.sharing = options.body.on
-
-      if (!options.body.on) {
-        backend.boards.clear()
+      if (options.method === 'POST') backend.sharing = options.body.on
+      return { on: backend.sharing }
+    } else if (path.startsWith('/boards/')) {
+      const id = decodeURIComponent(path.split('/')[2])
+      if (options.method === 'PUT') {
+        const { storageScope, ...board } = plain(options.body)
+        backend.boards.set(id, board)
+        return { stored: true }
       }
-    } else if (path.startsWith('/boards/') && options.method === 'PUT') {
-      backend.boards.set(path.split('/')[2], options.body)
+      if (!backend.boards.has(id)) throw new Error('404')
+      return plain(backend.boards.get(id))
     } else if (path.endsWith('/ack')) {
       backend.inbox = backend.inbox.filter(entry => entry.id !== path.split('/')[2])
     }
@@ -1171,13 +1184,14 @@ function profiles(installed) {
   return { backends, host: { state: { connectionId: { get: () => 'local' }, profile: { get: () => current } } }, rest, use: name => (current = name) }
 }
 
-test('after a profile switch, the new profile gets the sharing switch and the board copies', async () => {
+test('profile switching never mirrors boards or sharing and disabling sharing retains data', async () => {
   const hermes = profiles(['default', 'work'])
   const storage = memoryStorage()
   const wb = load({ host: hermes.host, rest: hermes.rest, storage })
 
-  wb.hydrate(storage)
+  await wb.initStorage(storage)
   wb.setBoard({ ...wb.$board.get(), items: [wb.makeNote({ text: 'Book the venue', x: 0, y: 0 })] })
+  await wb.flushStore()
   wb.setChatSharing(true)
 
   const seen = { backend: null, shared: false }
@@ -1195,20 +1209,23 @@ test('after a profile switch, the new profile gets the sharing switch and the bo
 
   hermes.use('work')
   await wb.syncChats(seen)
-  assert.equal(hermes.backends.work.sharing, true)
-  assert.equal(hermes.backends.work.boards.size, 1)
+  assert.equal(hermes.backends.work.sharing, false)
+  assert.equal(hermes.backends.work.boards.size, 0)
+  assert.equal(wb.$chatSharing.get(), false)
+  wb.setBoard({ ...wb.$board.get(), name: 'Work only' })
+  await wb.flushStore()
   assert.equal(wb.$chatBridge.get(), 'ok')
   assert.equal(wb.backendKey(), 'local|work')
 
-  // Sharing switched off in one profile reaches the other when Hermes is back on it.
+  // Sharing switched off in work retains its boards and leaves default untouched.
   wb.setChatSharing(false)
   await new Promise(resolve => setImmediate(resolve))
-  assert.equal(hermes.backends.work.boards.size, 0)
+  assert.equal(hermes.backends.work.boards.size, 1)
   assert.equal(hermes.backends.default.boards.size, 1)
   hermes.use('default')
   await wb.syncChats(seen)
-  assert.equal(hermes.backends.default.sharing, false)
-  assert.equal(hermes.backends.default.boards.size, 0)
+  assert.equal(hermes.backends.default.sharing, true)
+  assert.equal(hermes.backends.default.boards.size, 1)
 })
 
 test('a profile without the plugin says so, and the sync comes back when Hermes returns', async () => {
@@ -1233,7 +1250,7 @@ test('a profile without the plugin says so, and the sync comes back when Hermes 
   hermes.backends.default.sharing = false
   await wb.syncChats(seen)
   assert.equal(wb.$chatBridge.get(), 'ok')
-  assert.equal(hermes.backends.default.sharing, true)
+  assert.equal(hermes.backends.default.sharing, false)
 })
 
 test('a reply that arrives after a profile switch is not taken as the new profile\'s', async () => {
@@ -2456,4 +2473,230 @@ test('Tell the chat now writes the unheard changes into the message box and stop
   assert.deepEqual(plain(wb.$board.get().changes), [])
   // The page still never sends for the person.
   assert.equal(seen.some(([what]) => what === 'submit' || what === 'request'), false)
+})
+
+
+function legacyFixture() {
+  const board = { id: 'legacy', name: 'Original', items: [{ id: 'n', kind: 'note', x: 0, y: 0, text: 'Evidence', origin: { kind: 'agent', ref: 'session-a' }, influences: ['agent', 'suite'] }], links: [], sessions: [{ sessionId: 'session-a', profile: 'whiteboard-agent', title: 'WB · Original', at: 1, route: { profile: 'whiteboard-agent', connectionId: 'local' } }], changes: [{ kind: 'changed', text: 'Evidence', at: 1, origin: { kind: 'agent' } }] }
+  return { board, storage: memoryStorage({ 'boards-v1': { activeId: board.id, boards: [{ id: board.id }] }, 'board:legacy': board, 'settings:local|default': { agentProfile: 'legacy-agent' } }) }
+}
+
+test('canonical backend save preserves provenance sessions and captured routes without local canonical writes', async () => {
+  const hermes = profiles(['default'])
+  const { board, storage } = legacyFixture()
+  const wb = load({ host: hermes.host, rest: hermes.rest })
+  await wb.initStorage(storage)
+  assert.equal(hermes.backends.default.boards.size, 0, 'loading is not migration consent')
+  assert.notEqual(wb.$board.get().id, board.id, 'legacy board must not silently load')
+  assert.equal(wb.$storageState.get().migration, 1)
+  wb.setBoard({ ...wb.$board.get(), ...board, storageScope: wb.backendKey() })
+  await wb.flushStore()
+  assert.deepEqual(hermes.backends.default.boards.get(board.id).items, board.items)
+  assert.deepEqual(hermes.backends.default.boards.get(board.id).sessions, board.sessions)
+  assert.deepEqual(hermes.backends.default.boards.get(board.id).sessions[0].route, board.sessions[0].route)
+  assert.equal(storage.get('board:legacy'), board)
+  assert.ok([...storage.values.keys()].every(key => key.startsWith('ui:') || ['boards-v1', 'board:legacy', 'settings:local|default'].includes(key)))
+  assert.equal(await wb.saveStorageSettings({ boardStore: '/permitted/boards', exportRoots: ['/permitted/exports'], agentProfile: 'specialist' }), true)
+  assert.equal(hermes.backends.default.settings.boardStore, '/permitted/boards')
+  assert.deepEqual(plain(wb.$settings.get().exportRoots), ['/permitted/exports'])
+})
+
+test('backend failure is read-only without silent legacy fallback or canonical writes', async () => {
+  const { storage, board } = legacyFixture()
+  const wb = load({ rest: async () => { throw new Error('offline') } })
+  await wb.initStorage(storage)
+  const before = plain(wb.$board.get())
+  wb.setBoard({ ...wb.$board.get(), name: 'Must not persist' })
+  wb.writeNow()
+  await wb.flushStore()
+  assert.equal(wb.$storageState.get().ready, false)
+  assert.match(wb.$storageState.get().error, /read-only.*offline/i)
+  assert.notEqual(wb.$board.get().id, board.id)
+  assert.deepEqual(plain(wb.$board.get()), before)
+  assert.equal(storage.get('board:legacy'), board)
+  assert.equal(storage.values.size, 3)
+  assert.equal(await wb.saveStorageSettings({ boardStore: '/bad' }), false)
+})
+
+test('explicit migration verifies all fields and settings before archiving while retaining originals', async () => {
+  const hermes = profiles(['default'])
+  const { storage, board } = legacyFixture()
+  const wb = load({ host: hermes.host, rest: hermes.rest })
+  await wb.initStorage(storage)
+  assert.equal(hermes.backends.default.boards.size, 0)
+  assert.equal(await wb.migrateLegacy(), true)
+  assert.deepEqual(hermes.backends.default.boards.get(board.id), board)
+  assert.equal(hermes.backends.default.settings.agentProfile, 'legacy-agent')
+  assert.equal(storage.get('board:legacy'), board)
+  assert.equal(storage.get('migrated.local|default.board:legacy'), board)
+  assert.deepEqual(storage.get('migrated.local|default.boards-v1'), storage.get('boards-v1'))
+  assert.deepEqual(storage.get('migrated.local|default.settings'), { agentProfile: 'legacy-agent' })
+  assert.equal(wb.$storageState.get().migration, 0)
+  assert.equal(wb.$board.get().items[0].origin.ref, 'session-a')
+  assert.ok(hermes.backends.default.calls.includes('GET /boards/legacy'))
+})
+
+for (const failure of ['mismatched readback', 'existing board', 'missing board', 'malformed board']) {
+  test(`migration refuses ${failure} without marking or damaging originals`, async () => {
+    const hermes = profiles(['default'])
+    const { storage, board } = legacyFixture()
+    if (failure === 'missing board') storage.remove('board:legacy')
+    if (failure === 'malformed board') storage.set('board:legacy', { ...board, items: null })
+    const original = plain([...storage.values])
+    const rest = async (path, options) => {
+      if (failure === 'mismatched readback' && path === '/boards/legacy' && !options?.method) return { ...board, changes: [] }
+      return hermes.rest(path, options)
+    }
+    const wb = load({ host: hermes.host, rest })
+    await wb.initStorage(storage)
+    if (failure === 'existing board') hermes.backends.default.boards.set(board.id, { ...board, name: 'Do not overwrite' })
+    assert.equal(await wb.migrateLegacy(), false)
+    assert.deepEqual(plain([...storage.values].filter(([key]) => !key.startsWith('migration:'))), original)
+    assert.equal([...storage.values.keys()].some(key => key.startsWith('migrated.')), false)
+    if (failure === 'existing board') assert.equal(hermes.backends.default.boards.get(board.id).name, 'Do not overwrite')
+    if (failure.includes('board')) assert.equal(hermes.backends.default.calls.some(call => call.startsWith('PUT /boards/')), false)
+  })
+}
+
+test('pending failed saves stay in memory and retry only in their original profile', async () => {
+  const hermes = profiles(['default', 'work'])
+  let fail = true
+  const wb = load({ host: hermes.host, rest: (path, options) => {
+    if (fail && options?.method === 'PUT' && path.startsWith('/boards/')) return Promise.reject(new Error('disk unavailable'))
+    return hermes.rest(path, options)
+  } })
+  await wb.initStorage(memoryStorage())
+  const id = wb.$board.get().id
+  wb.setBoard({ ...wb.$board.get(), name: 'Recover me' })
+  await wb.flushStore()
+  assert.equal(wb.$storageState.get().ready, false)
+  assert.equal(wb.pending.get('local|default').get(id).name, 'Recover me')
+  hermes.use('work')
+  await wb.loadStore()
+  assert.equal(hermes.backends.work.boards.size, 0)
+  fail = false
+  hermes.use('default')
+  await wb.loadStore()
+  await wb.flushStore()
+  assert.equal(wb.$board.get().name, 'Recover me')
+  assert.equal(hermes.backends.default.boards.get(id).name, 'Recover me')
+  assert.equal(wb.pending.get('local|default').size, 0)
+  assert.equal(hermes.backends.work.boards.size, 0)
+})
+
+test('stale profile load cannot replace the new profile and queued saves never cross profiles', async () => {
+  const hermes = profiles(['default', 'work'])
+  let release
+  let delay = false
+  const wb = load({ host: hermes.host, rest: async (path, options) => {
+    const answer = await hermes.rest(path, options)
+    if (delay && path === '/settings' && !options?.method) { delay = false; await new Promise(resolve => { release = resolve }) }
+    return answer
+  } })
+  await wb.initStorage(memoryStorage())
+  const id = wb.$board.get().id
+  wb.setBoard({ ...wb.$board.get(), name: 'Queued default' })
+  hermes.use('work')
+  await wb.loadStore()
+  await wb.flushStore()
+  assert.equal(hermes.backends.work.boards.size, 0)
+  assert.equal(wb.pending.get('local|default').get(id).name, 'Queued default')
+  hermes.use('default')
+  delay = true
+  const stale = wb.loadStore()
+  await new Promise(resolve => setImmediate(resolve))
+  hermes.use('work')
+  await wb.loadStore()
+  const workId = wb.$board.get().id
+  release()
+  await stale
+  assert.equal(wb.$board.get().id, workId)
+  assert.equal(wb.$board.get().storageScope, 'local|work')
+  assert.equal(wb.$storageState.get().ready, true)
+  assert.equal(hermes.backends.work.boards.size, 0)
+})
+
+test('archive completion never changes a same-id board in another profile', async () => {
+  const hermes = profiles(['default', 'work'])
+  const { board } = legacyFixture()
+  for (const backend of Object.values(hermes.backends)) backend.boards.set(board.id, plain(board))
+  let release
+  const wb = load({ host: { ...hermes.host, requestProfile: () => new Promise(resolve => { release = resolve }) }, rest: hermes.rest })
+  await wb.initStorage(memoryStorage())
+  const pending = wb.archiveRun({ ...board.sessions[0], boardId: board.id })
+  hermes.use('work')
+  await wb.loadStore()
+  release({})
+  await pending
+  await wb.flushStore()
+  assert.equal(wb.$board.get().sessions[0].archived, undefined)
+  assert.equal(hermes.backends.work.boards.get(board.id).sessions[0].archived, undefined)
+})
+
+test('restore preserves text when legacy items lack coordinates', () => {
+  const wb = load()
+  const board = wb.restoreBoard({ id: 'b', items: [{ id: 'n', kind: 'note', text: 'Do not lose this' }] })
+  assert.equal(board.items.length, 1)
+  assert.equal(board.items[0].text, 'Do not lose this')
+  assert.equal(board.items[0].x, 0)
+  assert.equal(board.items[0].y, 0)
+})
+
+test('partial migration can resume after reload without overwriting verified boards', async () => {
+  const hermes = profiles(['default'])
+  const { board, storage } = legacyFixture()
+  let fail = true
+  const wb = load({ host: hermes.host, rest: (path, options) => {
+    if (fail && path === '/boards/legacy' && !options?.method) throw new Error('Read interrupted')
+    return hermes.rest(path, options)
+  } })
+  await wb.initStorage(storage)
+  assert.equal(await wb.migrateLegacy(), false)
+  assert.equal(hermes.backends.default.boards.size, 1)
+  fail = false
+  await wb.loadStore()
+  assert.equal(wb.$storageState.get().migration, 1)
+  assert.equal(await wb.migrateLegacy(), true)
+  assert.deepEqual(hermes.backends.default.boards.get(board.id), board)
+  assert.equal(storage.get('migration:local|default'), false)
+})
+
+test('legacy agent profile migrates even without legacy boards', async () => {
+  const hermes = profiles(['default'])
+  const storage = memoryStorage({ 'settings:local|default': { agentProfile: 'custom-web' } })
+  const wb = load({ host: hermes.host, rest: hermes.rest })
+  await wb.initStorage(storage)
+  assert.equal(wb.$storageState.get().settingsMigration, true)
+  assert.equal(await wb.migrateLegacy(), true)
+  assert.equal(hermes.backends.default.settings.agentProfile, 'custom-web')
+  assert.equal(storage.get('settings:local|default').agentProfile, 'custom-web')
+  assert.equal(wb.$storageState.get().settingsMigration, false)
+})
+
+test('rapid edits coalesce to the latest canonical board', async () => {
+  const hermes = profiles(['default'])
+  const wb = load({ host: hermes.host, rest: hermes.rest })
+  await wb.initStorage(memoryStorage())
+  for (let n = 0; n < 100; n += 1) wb.setBoard({ ...wb.$board.get(), name: `Revision ${n}` })
+  await wb.flushStore()
+  assert.equal(hermes.backends.default.boards.get(wb.$board.get().id).name, 'Revision 99')
+  assert.equal(hermes.backends.default.calls.filter(call => call.startsWith('PUT /boards/')).length, 1)
+})
+
+test('linked chat completion is discarded after switching profiles', async () => {
+  const hermes = profiles(['default', 'work'])
+  const { board } = legacyFixture()
+  for (const backend of Object.values(hermes.backends)) backend.boards.set(board.id, plain(board))
+  let release
+  const wb = load({ host: { ...hermes.host, requestProfile: () => new Promise(resolve => { release = resolve }) }, rest: hermes.rest })
+  await wb.initStorage(memoryStorage())
+  const pending = wb.finishAsk({ id: 'ask1', sid: 's1', marker: 'board-request', board: board.id, noteIds: ['n'], at: Date.now(), streamed: '' }, { text: 'Private answer in original profile' })
+  await new Promise(resolve => setImmediate(resolve))
+  hermes.use('work')
+  await wb.loadStore()
+  release({ messages: [{ role: 'user', text: 'board-request' }] })
+  assert.equal(await pending, 'gone')
+  await wb.flushStore()
+  assert.deepEqual(plain(wb.$board.get().proposals), [])
+  assert.equal(hermes.backends.work.calls.some(call => call.startsWith('PUT /boards/')), false)
 })
