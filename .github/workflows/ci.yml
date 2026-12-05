@@ -33,7 +33,7 @@ jobs:
         with:
           python-version: '3.12'
       - name: Install test tooling only
-        run: python -m pip install pytest==9.0.2
+        run: python -m pip install pytest==9.0.2 fastapi==0.115.12 httpx==0.28.1
       - name: Static plugin checks
         env:
           HERMES_DESKTOP_SRC: ${{ github.workspace }}/.ci-hermes/apps/desktop/src
@@ -43,4 +43,5 @@ jobs:
       - name: Python tests
         env:
           HERMES_HOME: ${{ runner.temp }}/whiteboard-test-home
-        run: python -m pytest tests
+          PYTHONPATH: tests
+        run: python -m pytest -p ci_no_skips tests
