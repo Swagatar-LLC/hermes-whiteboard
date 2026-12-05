@@ -80,7 +80,7 @@ def set_settings(value: dict) -> dict:
             if any(path.is_relative_to(root) for root in picked._protected(hermes_home())):
                 raise ValueError("Custom storage and export roots must be outside Hermes home")
             with ExitStack() as stack:
-                picked._directory(path, stack)
+                picked._directory(path, stack, forbidden=picked._protected_ids(hermes_home()))
         except (ValueError, OSError) as error:
             raise InvalidSettings(str(error)) from None
     current = settings()
@@ -160,7 +160,7 @@ class Boards:
                 os.mkdir("boards", mode=0o700, dir_fd=parent)
             except FileExistsError:
                 pass
-        return picked._directory(self.dir, stack)
+        return picked._directory(self.dir, stack, forbidden=picked._protected_ids(hermes_home()) if self.custom else ())
 
     def _read(self, fd, name):
         import stat

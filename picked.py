@@ -45,7 +45,23 @@ def _path(raw) -> Path:
     return path
 
 
-def _directory(path: Path, stack: ExitStack, start=None, parts=None):
+def _identity(fd):
+    info = os.fstat(fd)
+    return info.st_dev, info.st_ino
+
+
+def _protected_ids(home):
+    ids = set()
+    for root in _protected(home):
+        try:
+            info = root.stat()
+            ids.add((info.st_dev, info.st_ino))
+        except FileNotFoundError:
+            pass
+    return ids
+
+
+def _directory(path: Path, stack: ExitStack, start=None, parts=None, forbidden=()):
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     fd = os.open("/", flags) if start is None else start
     if start is None:
@@ -53,6 +69,8 @@ def _directory(path: Path, stack: ExitStack, start=None, parts=None):
     for part in path.parts[1:] if parts is None else parts:
         fd = os.open(part, flags, dir_fd=fd)
         stack.callback(os.close, fd)
+        if _identity(fd) in forbidden:
+            raise _Refused("Custom storage and exports must be outside Hermes home")
     return fd
 
 
@@ -75,12 +93,13 @@ def write_text(raw, text, home: Path | None = None, roots=None) -> dict:
             if any(candidate.is_relative_to(root) for root in protected):
                 raise _Refused("Whiteboard never exports inside the Hermes home folder.")
         with ExitStack() as stack:
-            opened = [(root, _directory(root, stack)) for root in configured]
+            forbidden = _protected_ids(home)
+            opened = [(root, _directory(root, stack, forbidden=forbidden)) for root in configured]
             matches = [(root, fd) for root, fd in opened if path != root and path.is_relative_to(root)]
             if not matches:
                 raise _Refused("The export must be inside a configured root.")
             root, root_fd = max(matches, key=lambda item: len(item[0].parts))
-            parent = _directory(path.parent, stack, root_fd, path.relative_to(root).parts[:-1])
+            parent = _directory(path.parent, stack, root_fd, path.relative_to(root).parts[:-1], forbidden=forbidden)
             temporary = ".whiteboard-" + secrets.token_hex(16) + ".tmp"
             fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=parent)
             try:
