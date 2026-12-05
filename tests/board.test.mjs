@@ -842,6 +842,24 @@ test('tier zero: every planning action uses a tool-less one-shot, never a sessio
   }
 })
 
+test('tier one: explicit web pick reaches session creation; legacy ignoring it still refuses', async () => {
+  const hermes = gateway()
+  const wb = load({ host: hermes.host })
+  await wb.runSession({ text: 'Research', title: 'Web pick', maxMs: 1000 })
+  assert.deepEqual(hermes.creates()[0].toolsets, ['web'])
+  assert.equal(hermes.calls.some(([method]) => method === 'prompt.submit'), true)
+  for (const options of [
+    { toolList: { sections: [{ tools: [{ name: 'web_search' }, { name: 'desktop_ui' }] }], total: 2 } },
+    { readyTools: ['web_search', 'desktop_ui'] }
+  ]) {
+    const legacy = gateway(options)
+    await assert.rejects(load({ host: legacy.host }).runSession({ text: 'Private', title: 'Legacy', maxMs: 1000 }), /web-only/)
+    assert.equal(legacy.calls.some(([method]) => method === 'prompt.submit'), false)
+    assert.equal(legacy.creates().length, 1)
+    assert.ok(legacy.calls.some(([method]) => method === 'session.archive'))
+  }
+})
+
 test('tier one: unexpected or unverifiable tools refuse before any prompt and archive the visible session', async () => {
   for (const toolList of [{}, { sections: [], total: 0 }, { sections: [{ tools: [{ name: 'terminal' }] }], total: 1 }, { sections: [{ tools: [{ name: 'web_search' }, {}] }], total: 2 }, { sections: [{ tools: [{ name: 'web_search' }] }], total: 2 }]) {
     const hermes = gateway({ toolList })
@@ -1102,7 +1120,7 @@ test('with Hermes default chosen, a session is created with no model at all', as
   const planning = await wb.runSession({ maxMs: 1000, maxSteps: 4, role: 'planning', text: 'lay it out', title: 'Whiteboard: test' })
   const agent = await wb.runSession({ maxMs: 1000, maxSteps: 4, text: 'do it', title: 'Whiteboard: test' })
 
-  assert.deepEqual(hermes.creates(), [{ profile: 'whiteboard-agent', title: `WB · ${wb.$board.get().name} · Whiteboard: test` }])
+  assert.deepEqual(hermes.creates(), [{ profile: 'whiteboard-agent', toolsets: ['web'], title: `WB · ${wb.$board.get().name} · Whiteboard: test` }])
   assert.deepEqual(hermes.calls[0], ['llm.oneshot', { task: 'whiteboard_planning', input: 'lay it out', max_tokens: 4096 }])
   assert.equal(planning.model, '')
   assert.equal(agent.model, '')
@@ -1119,7 +1137,7 @@ test('a chosen model reaches a visible dedicated-profile session with no hidden 
 
   const run = await wb.runSession({ maxMs: 1000, maxSteps: 4, role: 'agent', text: 'do it', title: 'T' })
 
-  assert.deepEqual(modern.creates(), [{ profile: 'whiteboard-agent', model: 'gpt-5.5', provider: 'openai', title: `WB · ${wb.$board.get().name} · T` }])
+  assert.deepEqual(modern.creates(), [{ profile: 'whiteboard-agent', toolsets: ['web'], model: 'gpt-5.5', provider: 'openai', title: `WB · ${wb.$board.get().name} · T` }])
   assert.equal(run.model, 'gpt-5.5')
 
   // An older backend cannot verify tools: refuse instead of retrying unrestricted.
@@ -1172,7 +1190,7 @@ test('a model Hermes refuses fails the run with a clear message and never falls 
     return true
   })
   // One attempt, with the model. No second create without it, and nothing was submitted.
-  assert.deepEqual(hermes.creates(), [{ profile: 'whiteboard-agent', model: 'gpt-5.5', provider: 'anthropic', title: `WB · ${wb.$board.get().name} · T` }])
+  assert.deepEqual(hermes.creates(), [{ profile: 'whiteboard-agent', toolsets: ['web'], model: 'gpt-5.5', provider: 'anthropic', title: `WB · ${wb.$board.get().name} · T` }])
   assert.equal(hermes.calls.some(([method]) => method === 'prompt.submit'), false)
 
   // Planning has no session/model fallback even when its RPC is unavailable.

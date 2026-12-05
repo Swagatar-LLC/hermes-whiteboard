@@ -46,19 +46,27 @@ k1 established what the host can and cannot enforce:
 **Tier 1: web only.** Hand to Hermes and Run the route keep agent sessions, under these rules:
 
 - Allowlist: exactly `web_search`, `web_extract`. Browser is **rejected** (see above).
-- Mechanism: runs use a dedicated profile (setting `agentProfile`, default `whiteboard-agent`)
-  whose config enables only the `web` toolset with no MCP servers and no connectors. The
-  host builds the agent from that config. The plugin never calls `tools.configure`,
+- Mechanism (Wren decided 2026-12-05, option C): runs pass an explicit `toolsets: ['web']`
+  pick on a dedicated profile (setting `agentProfile`, default `whiteboard-agent`), with
+  no MCP servers or connectors. The pick skips the GUI surface fold-in on the owner wire.
+  At install, resolve every host toolset and disable exactly those disjoint from
+  `{web_search, web_extract}`. Disabled groups subtract tools last: disabling overlapping
+  aliases/aggregates would remove the permitted tools too. Verify with the host selector
+  that `['web']` yields exactly both web tools and every single pick plus their union
+  yields only web tools (or refuses). Any surviving non-web tool fails installation,
+  naming it. Option (a), a non-desktop source, is impossible: the Desktop client forces
+  `source: gui`; option (b), a host opt-out, is deferred. The plugin never calls `tools.configure`,
   `profiles.create` or `profiles.configure`: creating that profile is Jeff's capability
   grant, done once by hand from the install steps.
-- Preflight (fail closed): after `session.create({profile, title, cwd, hidden:false})`, the page
+- Preflight (unchanged, fail closed): after `session.create({profile, title, cwd, toolsets:['web']})`, the page
   calls `tools.show({session_id})` and refuses to submit unless the returned tool names are a
   non-empty subset of the allowlist. Missing method, error, an unknown profile, or any extra
   tool → no prompt is sent, the session is archived, and the note shows why.
-- Residual (asserted): the agent builds asynchronously; if `tools.show` answers from config
-  before the build and the build then hits the all-tools fallback, the check passes falsely.
-  The tripwire (§4) is the backstop. k4 should check after the agent is ready if the host
-  exposes readiness; otherwise record the gap.
+  A legacy wire that ignores the pick still refuses its extra GUI tools; there is no retry
+  without the pick. Assembled-tool readiness and the runtime drift watch remain required.
+- Readiness: require the assembled `session.info` tool snapshot as well as `tools.show`,
+  and verify session tool progress before submitting. Runtime drift still interrupts;
+  those observations are not an immutable host grant. The tripwire (§4) remains a backstop.
 - Out of the prompt: the "do not write files…" lines stay as guidance only; they are not a
   control.
 - `approval.pending` denial stays as a secondary signal (cheap, harmless).

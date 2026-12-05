@@ -3130,7 +3130,7 @@ async function createAgentSession(title, choice, board) {
   })
   try {
     // Explicit profile: never silently use the selected chat profile.
-    created = await request('session.create', sessionParams({ profile, title, ...(cwd ? { cwd } : {}) }, choice))
+    created = await request('session.create', sessionParams({ profile, title, toolsets: ['web'], ...(cwd ? { cwd } : {}) }, choice))
   } catch (error) {
     stopInfo()
     throw choice && /model|provider/i.test(errorText(error)) ? modelRefusal(error, 'agent', choice) : error
