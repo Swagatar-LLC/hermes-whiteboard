@@ -16,8 +16,8 @@ set -euo pipefail
 
 PROFILE=whiteboard-trial
 REPO=Swagatar-LLC/hermes-whiteboard
-PLUGIN_SHA=a23149b9e85a53bf3566caac6696ee1c314c3837
-PLUGIN_JS_SHA256=d05a1a97f6ca682d6c7af27b0ea7b0bea515a40ab52fd3101bc7fd493342efbc
+PLUGIN_SHA=be19534cd9967ba438035da6fbf2a4293a5e8676
+PLUGIN_JS_SHA256=3d1dfd4f7d83786efa996b0979154befb31d19edf6c4ec71f2365d1ac5f3d60d
 
 DRY=0
 case "${1:-}" in
