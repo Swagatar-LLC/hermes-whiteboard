@@ -905,7 +905,11 @@ test('session RPCs remain on the creation route, never the ambient gateway', asy
   }
   hermes.host.request = async () => { throw new Error('Wrong ambient gateway') }
   const wb = load({ host: hermes.host })
-  const result = await wb.runSession({ text: 'x', title: 'T', maxMs: 1000 })
+  // An owner-route regression must fail an assertion, not merely crash the test.
+  let result
+  await assert.doesNotReject(async () => {
+    result = await wb.runSession({ text: 'x', title: 'T', maxMs: 1000 })
+  }, 'session RPCs must stay on the owner route')
   assert.match(result.reply, /All done/)
   await wb.archiveRun(wb.$board.get().sessions[0])
   assert.deepEqual(routed.map(([route]) => route), Array(routed.length).fill('whiteboard-agent'))

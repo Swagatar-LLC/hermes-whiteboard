@@ -5,6 +5,8 @@ Run with the same pytest interpreter used for the suite:
 """
 import argparse
 import os
+import re
+import xml.etree.ElementTree as ET
 from pathlib import Path
 import shutil
 import subprocess
@@ -13,7 +15,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parent.parent
 JS = ROOT / 'desktop/plugin.js'
-# Each variant removes one enforcing decision from the real source.
+# Each variant removes one coherent enforcing boundary from the real source.
 MUTATIONS = [
     ('tier-zero', "if (role === 'planning')", 'if (false)', 'tier zero:'),
     ('ask-tier', "role: 'planning',\n      text: askPrompt", "role: 'agent',\n      text: askPrompt", 'tier zero:'),
@@ -34,9 +36,9 @@ MUTATIONS = [
     ('delimiter', ".replaceAll('<', '‹').replaceAll('>', '›').slice(0, 600)", '.slice(0, 600)', 'prior results are'),
     ('tripwire-tool', "if (!WEB_TOOLS.has(name)) return `Stopped: unexpected tool ${name || '(missing name)'}.`", "if (!WEB_TOOLS.has(name)) return ''", 'tripwire interrupts'),
     ('tripwire-args', "return 'Stopped: web_extract URL arguments are unavailable.'", "return ''", 'tripwire interrupts'),
-    ('tripwire-shingle', 'n + 5 <= words.length', 'n + 50000 <= words.length', 'tripwire interrupts'),
+    ('tripwire-shingle', 'n + 4 <= words.length', 'n + 50000 <= words.length', 'tripwire interrupts'),
     ('tripwire-run', 'n + 32 <= board.length', 'n + 320000 <= board.length', 'tripwire interrupts'),
-    ('tripwire-blob', 'if (/[A-Za-z0-9_+\\/-]{64,}/.test(decoded))', 'if (false)', 'tripwire interrupts'),
+    ('tripwire-blob', 'if (/[A-Za-z0-9_+\\/-]{24,}/.test(decoded) || /(?:[A-Za-z0-9_+-]{16,}[.,;~/:=-]){2,}[A-Za-z0-9_+-]{16,}/.test(decoded))', 'if (false)', 'tripwire interrupts'),
     ('tripwire-interrupt', "if (refusal) {\n        interrupt()", 'if (refusal) {', 'tripwire interrupts'),
     ('archive', "async function archiveRun(run) {\n  const scope = storeKey\n  try {\n    await routeRequest(run.route, 'session.archive', { profile: run.profile, session_id: run.sessionId, archived: true })", "async function archiveRun(run) {\n  const scope = storeKey\n  try {\n    void 0", 'visible run records'),
     ('migration-readback', 'if (JSON.stringify(verified) !== JSON.stringify(board))', 'if (false)', 'migration refuses'),
@@ -45,21 +47,27 @@ MUTATIONS = [
     ('read-only-guard', 'return storeKey === null || (storeKey === backendKey() && $storageState.get().ready)', 'return true', 'backend failure is read-only'),
     ('pending-recovery', 'for (const board of pendingBoards.get(key)?.values() || []) storeValues.set(boardKey(board.id), board)', 'void 0', 'pending failed saves'),
     ('run-record-scope', 'const sameStoreScope = scope => scope === null || (scope === storeKey && scope === backendKey())', 'const sameStoreScope = scope => true', 'archive completion never changes'),
+    ('E1-whole-url', 'decoded = url.href', 'decoded = url.pathname + url.search', 'E1 extraction'),
+    ('E1-host-cap', 'if (hosts.size > 8)', 'if (false)', 'E1 extraction'),
+    ('E2-progress', "if (progress?.key !== 'verbose' || progress.scope !== 'session' || !['all', 'new', 'verbose'].includes(progress.value))", 'if (false)', 'E2 progress'),
+    ('E3-runtime', 'if (!allowedTools(names)) {', 'if (false) {', 'E3 every'),
+    ('E3-preprompt', "if (!allowedTools(ready.get(sid))) throw new Error('Session tools drifted outside the web-only grant. Whiteboard will not run.')", 'void 0', 'E3 tools drifting'),
+    ('S6-migration-fields', '${mismatchFields(board, verified)}', 'unknown', 'migration refuses mismatched readback'),
 ]
 PY_MUTATIONS = [
     ('run-profile-exists', 'runs.py', 'if not profile_exists(profile):', 'if False:', 'test_run_folder_requires_existing_profile_and_valid_board'),
     ('run-board-id', 'runs.py', 'if not isinstance(board_id, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", board_id):', 'if False:', 'test_run_folder_requires_existing_profile_and_valid_board'),
     ('run-path-boundary', 'runs.py', 'if not cwd.resolve().is_relative_to(home.resolve()):', 'if False:', 'test_run_folder_requires_existing_profile_and_valid_board'),
-    ('sharing-origin', 'tools.py', '"notes": [_origin_data(n) for n in board.get("notes") or []]', '"notes": board.get("notes") or []', 'test_read_labels_and_quotes_nonperson_items'),
+    ('sharing-origin', 'tools.py', 'safe = _origin_data({key: value for key, value in item.items()\n                             if key in {*caps, "origin", "influences", "kanban"}})', 'safe = {**item, "origin": item.get("origin", {})}', 'test_read_labels_and_quotes_nonperson_items'),
     ('follow-origin', 'follow.py', 'extra = f" [origin: {source}]"', 'extra = f""', 'test_follow_origin_label_and_quote'),
     ('follow-quote', 'follow.py', 'text = "> " + text', 'text = text', 'test_follow_origin_label_and_quote'),
-    ('export-default', 'picked.py', 'raise _Refused("Export roots are not configured.")', 'roots = [path.parent]', 'test_exports_disabled_by_default'),
-    ('export-allowlist', 'picked.py', 'opened = [(root, _directory(root, stack)) for root in configured]', 'opened = [(path.parent, _directory(path.parent, stack))]', 'test_outside_root_and_symlink_destination_are_untouched'),
-    ('export-traversal', 'picked.py', 'or ".." in value.split("/")', 'or False', 'test_rejects_traversal_instruction_files_and_extensions'),
+    ('export-default', 'picked.py', 'raise _Refused("Export roots are not configured.")', 'roots = [path.parent]', 'test_mutation_default_export'),
+    ('export-allowlist', 'picked.py', 'opened = [(root, _external_directory(root, home, stack)) for root in configured]', 'opened = [(path.parent, _directory(path.parent, stack))]', 'test_outside_root_and_symlink_destination_are_untouched'),
+    ('export-traversal', 'picked.py', 'or ".." in value.split("/")', 'or False', 'test_mutation_traversal'),
     ('export-filenames', 'picked.py', 'path.name.lower() in _FORBIDDEN', 'False', 'test_rejects_traversal_instruction_files_and_extensions'),
     ('directory-nofollow', 'picked.py', 'flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW', 'flags = os.O_RDONLY | os.O_DIRECTORY', 'test_symlink_swap_before_component_open_is_refused or test_directory_swap_refused_for_every_board_operation'),
-    ('export-leaf', 'picked.py', 'if mode is not None and not stat.S_ISREG(mode):', 'if False:', 'test_leaf_swapped_to_symlink_before_final_check_refused'),
-    ('export-size', 'picked.py', 'if len(data) > MAX_WRITE_BYTES:', 'if False:', 'test_invalid_text_size_and_missing_parent_leave_no_tempfiles'),
+    ('export-leaf', 'picked.py', 'if not stat.S_ISREG(mode):', 'if False:', 'test_leaf_swapped_to_symlink_before_final_check_refused'),
+    ('export-size', 'picked.py', 'if len(data) > MAX_WRITE_BYTES:', 'if False:', 'test_mutation_export_size'),
     ('export-atomic', 'picked.py', 'os.replace(temporary, path.name, src_dir_fd=parent, dst_dir_fd=parent)', 'fd = os.open(path.name, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600, dir_fd=parent)\n                os.write(fd, data)\n                os.close(fd)', 'test_hardlinked_destination_is_replaced_not_written_through'),
     ('stream-cap', 'validation.py', 'if len(data) + len(chunk) > limit:', 'if False:', 'test_streaming_limits_before_parsing'),
     ('predecode-depth', 'validation.py', '    check_depth(data)', '    pass', 'test_depth_scanner_handles_escaped_delimiters_before_decode'),
@@ -80,11 +88,52 @@ PY_MUTATIONS = [
     ('custom-store-nonempty', 'store.py', 'if value.get("boardStore", "") != current["boardStore"] and Boards().all():', 'if False:', 'test_profiles_settings_and_custom_store'),
     ('legacy-mirror-backup', 'store.py', 'os.link(name, backup, src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)', 'pass', 'test_legacy_preserved_and_inbox_limits'),
     ('export-home-protection', 'picked.py', 'if any(candidate.is_relative_to(root) for root in protected):', 'if False:', 'test_protects_default_home_and_supplied_profile_parent'),
+    ('S1-identity', 'picked.py', 'if _identity(fd) in forbidden:', 'if False:', 'test_case_alias'),
+    ('S2-owned-directory', 'store.py', '"hermes-whiteboard" if custom else "boards"', '"." if custom else "boards"', 'test_mutation_owned_directory'),
+    ('S2-board-shape', 'store.py', 'and (isinstance(value.get("items"), list) or isinstance(value.get("notes"), list))', 'and True', 'test_mutation_board_shape'),
+    ('S2-marker', 'store.py', 'if os.listdir(fd):', 'if False:', 'test_store_rejects_home_root_and_unmarked_nonempty_directory'),
+    ('S3-instruction-names', 'picked.py', 'path.name.lower() in _FORBIDDEN', 'False', 'test_export_instruction_paths_refused'),
+    ('S3-hidden-destinations', 'picked.py', 'if any(part.startswith(".") for part in path.relative_to(root).parts):', 'if False:', 'test_export_instruction_paths_refused'),
+    ('S3-broad-root', 'picked.py', 'if identity == (info.st_dev, info.st_ino):', 'if False:', 'test_export_broad_roots_and_home_dotdirs_refused'),
+    ('S3-dot-root', 'picked.py', 'if any(part.startswith(".") for part in path.relative_to(common).parts):', 'if False:', 'test_export_broad_roots_and_home_dotdirs_refused'),
+    ('S4-read-field-cap', 'tools.py', 'return value[:limit]', 'return value', 'test_read_bounds_serialized_output_and_projects_fields'),
+    ('S4-read-output-cap', 'tools.py', 'if len(serialize().encode("utf-8")) > 64 * 1024:', 'if False:', 'test_read_bounds_serialized_output_and_projects_fields'),
+    ('S7-plugin-mode', 'store.py', 'path.chmod(0o700)', 'pass', 'test_plugin_directory_is_private'),
+    ('S7-board-directory-mode', 'store.py', 'os.fchmod(fd, 0o700)', 'pass', 'test_storage_directories_are_private'),
+    ('S7-inbox-directory-mode', 'store.py', 'self.dir.chmod(0o700)', 'pass', 'test_storage_directories_are_private'),
+    ('S7-file-mode', 'store.py', 'fd, name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)', 'fd, name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)\n    os.fchmod(fd, 0o644)', 'test_storage_files_are_private_on_write'),
+    ('export-preserve-mode', 'picked.py', 'os.fchmod(stream.fileno(), stat.S_IMODE(mode) & 0o777)', 'pass', 'test_atomic_export_preserves_existing_permissions'),
+    ('system-alias', 'picked.py', 'path = Path("/private" + alias).joinpath(*path.parts[2:])', 'pass', 'test_mutation_system_alias'),
+    ('S4-field-projection', 'tools.py', 'truncated |= bool(item.keys() - {*caps, "origin", "action"})', 'out.update(item)\n        truncated |= bool(item.keys() - {*caps, "origin", "action"})', 'test_read_bounds_serialized_output_and_projects_fields'),
+    ('S7-board-file-mode', 'store.py', 'fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=parent)', 'fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=parent)', 'test_storage_files_are_private_on_write'),
 ]
 
 
+# Lexical and inode checks deliberately overlap. Remove the complete protected
+# boundary (including hidden-path policy for exports), never demand that one
+# redundant check alone be load-bearing on a case-sensitive filesystem.
+EXTRA_EDITS = {
+    # '..' is also a hidden component; remove both overlapping traversal guards.
+    'export-traversal': [('picked.py', 'if any(part.startswith(".") for part in path.relative_to(root).parts):', 'if False:')],
+    # Four-word shingles subsume the old long text witness. Remove both
+    # plaintext detectors together; encoded-data heuristics remain enabled.
+    'tripwire-run': [('desktop/plugin.js', 'n + 4 <= words.length', 'n + 40000 <= words.length')],
+    'custom-store-protection': [('picked.py', 'fd = _directory(path, stack, forbidden=_protected_ids(home))', 'fd = _directory(path, stack)'), ('picked.py', 'if identity == (info.st_dev, info.st_ino):', 'if False:'), ('picked.py', 'if any(part.startswith(".") for part in path.relative_to(common).parts):', 'if False:')],
+    'export-home-protection': [('picked.py', 'fd = _directory(path, stack, forbidden=_protected_ids(home))', 'fd = _directory(path, stack)'), ('picked.py', 'if identity == (info.st_dev, info.st_ino):', 'if False:'), ('picked.py', 'if any(part.startswith(".") for part in path.relative_to(common).parts):', 'if False:'), ('picked.py', 'if any(part.startswith(".") for part in path.relative_to(root).parts):', 'if False:')],
+    # Directory isolation and marker ownership are one boundary; either alone
+    # stops adopting an unrelated project. Board-shape checks remain enabled.
+    'S2-owned-directory': [('store.py', 'if self.custom:', 'if False:'), ('store.py', '"hermes-whiteboard" if self.custom else "boards"', '"." if self.custom else "boards"')],
+    'S2-board-shape': [('store.py', 'if not stat.S_ISREG(mode) or old is None:', 'if not stat.S_ISREG(mode):')],
+    'S1-identity': [('picked.py', 'if identity == (info.st_dev, info.st_ino):', 'if False:'), ('picked.py', 'if any(part.startswith(".") for part in path.relative_to(common).parts):', 'if False:'), ('store.py', 'if any(path.is_relative_to(root) for root in picked._protected(hermes_home())):', 'if False:')],
+}
+
+
 def run(command, env=None, cwd=ROOT):
-    result = subprocess.run(command, cwd=cwd, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
+    # A full baseline may leave settings pointing at a now-deleted pytest root.
+    # Each subprocess gets fresh config, not just a shared disposable operator HOME.
+    with tempfile.TemporaryDirectory(prefix='whiteboard-probe-home-', dir=os.environ['TMPDIR']) as home:
+        isolated = {**(env or os.environ), 'HOME': home, 'HERMES_HOME': str(Path(home) / '.hermes')}
+        result = subprocess.run(command, cwd=cwd, env=isolated, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
     return result.returncode, result.stdout
 
 
@@ -115,12 +164,20 @@ def main():
         for name, old, new, pattern in MUTATIONS:
             assert source.count(old) == (3 if name == 'stale-profile-load' else 1), (name, source.count(old))
             path = scratch / 'plugin.mjs'
-            path.write_text(source.replace(old, new))
+            mutated = source.replace(old, new)
+            for _, before, after in EXTRA_EDITS.get(name, []):
+                assert before in mutated, (name, before)
+                mutated = mutated.replace(before, after)
+            path.write_text(mutated)
             env = {**os.environ, 'WHITEBOARD_TEST_SOURCE': str(path)}
-            code, output = run(['node', '--test', '--test-name-pattern', pattern, 'tests/board.test.mjs'], env=env)
+            code, output = run(['node', '--test', '--test-reporter=tap', '--test-name-pattern', pattern, 'tests/board.test.mjs'], env=env)
             log.append(f'REMOVED {name}; exit={code}\n{output}')
             args.output.write_text('\n\n'.join(log))
-            if not (code == 1 and ('ERR_ASSERTION' in output or 'AssertionError' in output or 'Wrong ambient gateway' in output) and 'SyntaxError' not in output): problems.append(name)
+            failed = re.findall(r'^not ok ', output, re.MULTILINE)
+            failure_codes = re.findall(r"^\s+code: '([^']+)'", output, re.MULTILINE)
+            valid = code == 1 and failed and len(failed) == len(failure_codes) and all(
+                value == 'ERR_ASSERTION' for value in failure_codes) and '# cancelled 0' in output
+            if not valid: problems.append(name)
             print(f'{"UNPROVEN" if name in problems else "RED"} {name}: exit {code}')
         copy = scratch / 'package'
         copy.mkdir()
@@ -134,20 +191,37 @@ def main():
             path = copy / filename
             original = (ROOT / filename).read_text()
             assert original.count(old) >= 1, name
-            path.write_text(original.replace(old, new))
+            originals = {filename: original}
+            edits = [(filename, old, new), *EXTRA_EDITS.get(name, [])]
+            for target, before, after in edits:
+                target_path = copy / target
+                originals.setdefault(target, target_path.read_text())
+                content = target_path.read_text()
+                assert before in content, (name, before)
+                target_path.write_text(content.replace(before, after))
             for cache in copy.rglob("__pycache__"): shutil.rmtree(cache)
-            code, output = run([sys.executable, '-m', 'pytest', 'tests', '-q', '-k', pattern], cwd=copy)
-            path.write_text(original)
+            code, output = run([sys.executable, '-m', 'pytest', 'tests', '-q', '-k', pattern, '--junitxml', str(scratch / 'result.xml')], cwd=copy)
+            for target, content in originals.items():
+                (copy / target).write_text(content)
             log.append(f'REMOVED {name}; exit={code}\n{output}')
             args.output.write_text('\n\n'.join(log))
-            if not (code == 1 and ('AssertionError' in output or 'Failed: DID NOT RAISE' in output) and 'SyntaxError' not in output and 'ImportError' not in output): problems.append(name)
+            report = ET.parse(scratch / 'result.xml').getroot()
+            failures = report.findall('.//failure')
+            valid = code == 1 and failures and not report.findall('.//error') and all(
+                (failure.get('message', '').startswith('Failed: DID NOT RAISE') or
+                 re.search(r'(?m)^tests/[^\n]+\.py:\d+: AssertionError', failure.text or ''))
+                for failure in failures)
+            if not valid: problems.append(name)
             print(f'{"UNPROVEN" if name in problems else "RED"} {name}: exit {code}')
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text('\n\n'.join(log))
     if problems:
         print('SURVIVED OR INVALID: ' + ', '.join(problems))
         raise SystemExit(1)
-    print(f'VERIFIED: {len(MUTATIONS) + len(PY_MUTATIONS)} controls went red; original source untouched. Log: {args.output}')
+    summary = f'VERIFIED: {len(MUTATIONS) + len(PY_MUTATIONS)} mutation probes went red; original production source untouched. Log: {args.output}'
+    with args.output.open('a') as stream:
+        stream.write('\n\n' + summary + '\n')
+    print(summary)
 
 
 if __name__ == '__main__':
