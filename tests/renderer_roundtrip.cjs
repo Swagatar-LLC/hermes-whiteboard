@@ -41,6 +41,23 @@ async function main() {
     set: (key, value) => values.set(key, value), remove: key => values.delete(key) }
   await wb.initStorage(legacy)
   assert.equal(wb.$storageState.get().migration, 1)
+  // Real API validation drops unknown keys: the migration consumer must name them,
+  // refuse completion, and keep every legacy value for recovery.
+  const unsupported = { ...board, custom: { evidence: 'retained locally' }, anotherCustom: 42 }
+  values.set('board:legacy1', unsupported)
+  assert.equal(await wb.migrateLegacy(), false)
+  assert.match(wb.$toast.get().text, /Board legacy1:/)
+  assert.match(wb.$toast.get().text, /custom/)
+  assert.match(wb.$toast.get().text, /anotherCustom/)
+  assert.match(wb.$toast.get().text, /originals kept/)
+  assert.deepEqual(values.get('board:legacy1'), unsupported)
+  assert.deepEqual(values.get('boards-v1'), original['boards-v1'])
+  assert.equal([...values.keys()].some(key => key.startsWith('migrated.')), false)
+  // A retry against the already-written canonical board still refuses the mismatch.
+  assert.equal(await wb.migrateLegacy(), false)
+  assert.match(wb.$toast.get().text, /custom/)
+  assert.deepEqual(values.get('board:legacy1'), unsupported)
+  values.set('board:legacy1', board)
   assert.equal(await wb.migrateLegacy(), true, JSON.stringify(wb.$toast.get()))
   assert.equal(wb.$settings.get().agentProfile, 'roundtrip-agent')
   const current = wb.$board.get()

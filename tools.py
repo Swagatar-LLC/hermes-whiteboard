@@ -132,10 +132,11 @@ def whiteboard_list(args: dict, **context) -> str:
 
 READ_SCHEMA = {
     "name": "whiteboard_read",
-    "description": "Read one of the person's Whiteboard boards: its sections and every note with its id, "
+    "description": "Read a bounded view of one of the person's Whiteboard boards: its sections and notes with ids, "
                    "section, owner, due date, whether it is an action item, the status its linked chat last "
-                   "reported, and the result a Hermes agent delivered for it. It also says whether the board is "
-                   "linked to this chat. whiteboard_propose needs the note ids. " + UNTRUSTED,
+                   "reported, and the result a Hermes agent delivered for it. Output is limited to 64 KiB, "
+                   "with per-field caps; truncated is true when fields or items are omitted or shortened. "
+                   "It also says whether the board is linked to this chat. whiteboard_propose needs the note ids. " + UNTRUSTED,
     "parameters": {
         "type": "object",
         "properties": {"board": {"type": "string", "description": "Board id or name from whiteboard_list."}},
@@ -151,17 +152,58 @@ def whiteboard_read(args: dict, **context) -> str:
     ref = str(args.get("board") or "")
     board = Boards(shared=True).find(ref)
     if not board:
-        return _no_board(ref)
-    return json.dumps({
-        "ok": True,
-        "board": board.get("id"),
-        "name": board.get("name"),
-        "layout": board.get("layout"),
-        "sections": [_origin_data(s) for s in board.get("sections") or []],
-        "notes": [_origin_data(n) for n in board.get("notes") or []],
-        "linked_to_this_chat": _linked_here(board, context),
-        "note": UNTRUSTED,
-    }, ensure_ascii=False)
+        missing = json.loads(_no_board(ref[:200]))
+        names = missing.get("boards", [])
+        missing["boards"] = [name[:MAX_TITLE] if isinstance(name, str) else None for name in names]
+        missing["truncated"] = len(ref) > 200 or names != missing["boards"]
+        return json.dumps(missing, ensure_ascii=True)
+    # Cap the serialized UTF-8 result, not just source text (quotes/newlines expand).
+    truncated = False
+
+    def text(value, limit):
+        nonlocal truncated
+        if not isinstance(value, str):
+            truncated |= value is not None
+            return None
+        truncated |= len(value) > limit
+        return value[:limit]
+
+    def project(item):
+        nonlocal truncated
+        caps = {"id": 200, "text": MAX_TEXT, "title": MAX_TITLE,
+                "result": MAX_RESULT_TEXT, "section": MAX_TITLE, "owner": 40,
+                "due": 40, "label": 40, "sticker": 40, "status": 120}
+        if not isinstance(item, dict):
+            truncated = True
+            return {}
+        # Quote untrusted data before capping, so added quote markers count too.
+        safe = _origin_data({key: value for key, value in item.items()
+                             if key in {*caps, "origin", "influences", "kanban"}})
+        out = {key: text(safe[key], cap) for key, cap in caps.items() if key in safe}
+        out["origin"] = safe["origin"]
+        if isinstance(item.get("action"), bool):
+            out["action"] = item["action"]
+        truncated |= bool(item.keys() - {*caps, "origin", "action"})
+        return out
+
+    result = {"ok": True, "board": text(board.get("id"), 200),
+              "name": text(board.get("name"), MAX_TITLE),
+              "layout": text(board.get("layout"), 40), "sections": [], "notes": [],
+              "linked_to_this_chat": _linked_here(board, context),
+              "note": UNTRUSTED, "truncated": False}
+
+    def serialize():
+        return json.dumps(result, ensure_ascii=True)
+
+    for key in ("sections", "notes"):
+        for item in board.get(key) or []:
+            result[key].append(project(item))
+            if len(serialize().encode("utf-8")) > 64 * 1024:
+                result[key].pop()
+                truncated = True
+                break
+    result["truncated"] = bool(truncated)
+    return serialize()
 
 
 # --- whiteboard_propose ---------------------------------------------------------------------------

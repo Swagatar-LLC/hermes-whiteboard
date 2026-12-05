@@ -1658,21 +1658,28 @@ async function migrateLegacy() {
   const key = backendKey()
   const legacy = legacyStorage.get(INDEX_KEY, null) || { boards: [] }
   const candidates = (Array.isArray(legacy.boards) ? legacy.boards : []).map(meta => legacyStorage.get(boardKey(meta.id), null))
+  const mismatchFields = (original, actual) => [...new Set([...Object.keys(original), ...Object.keys(actual || {})])]
+    .filter(field => JSON.stringify(original[field]) !== JSON.stringify(actual?.[field])).join(', ') || '(field ordering)'
+  let blockingBoard = null
   try {
-    if (candidates.some(board => !board || !Array.isArray(board.items))) throw new Error('A legacy board is missing or malformed; originals kept')
+    for (const [index, board] of candidates.entries()) {
+      if (!board || !Array.isArray(board.items)) throw new Error(`Board ${legacy.boards[index].id}: ${board ? 'items is malformed' : 'board is missing'}; originals kept`)
+    }
     legacyStorage.set(`migration:${key}`, true)
     $storageState.set({ ...$storageState.get(), ready: false, error: 'Verifying legacy migration; originals are kept…' })
     for (const board of candidates) {
+      blockingBoard = board.id
       if (key !== backendKey()) throw new Error('Profile changed during migration; originals kept')
       const existing = (await pluginRest('/boards'))?.boards?.find(value => value.id === board.id)
       if (key !== backendKey()) throw new Error('Profile changed during migration; originals kept')
-      if (Array.isArray(existing?.items) && JSON.stringify(existing) !== JSON.stringify(board)) throw new Error(`Board ${board.id} already exists; originals kept`)
+      if (Array.isArray(existing?.items) && JSON.stringify(existing) !== JSON.stringify(board)) throw new Error(`Already exists; mismatched fields: ${mismatchFields(board, existing)}; originals kept`)
       if (!Array.isArray(existing?.items)) await pluginRest(`/boards/${encodeURIComponent(board.id)}`, { method: 'PUT', body: board })
       if (key !== backendKey()) throw new Error('Profile changed during migration; originals kept')
       const verified = await pluginRest(`/boards/${encodeURIComponent(board.id)}`)
       // Compare every original field: unknown fields must not disappear unnoticed.
-      if (JSON.stringify(verified) !== JSON.stringify(board)) throw new Error('Migration read-back differs; originals kept')
+      if (JSON.stringify(verified) !== JSON.stringify(board)) throw new Error(`Migration read-back differs; mismatched fields: ${mismatchFields(board, verified)}; originals kept`)
     }
+    blockingBoard = null
     if (key !== backendKey()) throw new Error('Profile changed during migration; originals kept')
     const oldSettings = legacyStorage.get(`settings:${key}`, null)
     if (oldSettings?.agentProfile) {
@@ -1689,7 +1696,7 @@ async function migrateLegacy() {
     await loadStore()
     return true
   } catch (error) {
-    $toast.set({ kind: 'error', text: errorText(error) })
+    $toast.set({ kind: 'error', text: `${blockingBoard ? `Board ${blockingBoard}: ` : ''}${errorText(error)}${/originals kept/.test(errorText(error)) ? '' : '; originals kept'}` })
     if (key === backendKey()) $storageState.set({ ...$storageState.get(), ready: true, error: '' })
     return false
   }
